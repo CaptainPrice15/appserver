@@ -1,10 +1,12 @@
 const express = require('express');
 const http = require('http');
+const https = require('https');
 const WebSocket = require('ws');
 const cors = require('cors');
 const fs = require('fs');
 const path = require('path');
 const cryptoVault = require('./cryptoVault');
+const { getDb } = require('./db');
 const offlineStore = require('./offlineStore');
 const { normalizePhone, phonesMatch } = require('./phoneUtils');
 
@@ -12,6 +14,50 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 app.set('trust proxy', 1); // Trust Nginx reverse proxy on OCI
+
+// Lightweight per-IP sliding-window rate limiter for REST API routes
+const apiRateWindowMs = 60 * 1000;
+const apiRateMax = 300;
+const apiRateMap = new Map();
+app.use('/api', (req, res, next) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  let bucket = apiRateMap.get(ip);
+  if (!bucket || now - bucket.start > apiRateWindowMs) {
+    bucket = { start: now, count: 0 };
+    apiRateMap.set(ip, bucket);
+  }
+  bucket.count++;
+  if (bucket.count > apiRateMax) {
+    return res.status(429).json({ error: 'Too many requests, slow down.' });
+  }
+  next();
+});
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, b] of apiRateMap.entries()) {
+    if (now - b.start > apiRateWindowMs) apiRateMap.delete(ip);
+  }
+}, apiRateWindowMs).unref();
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function requireAdminTokenIfSet(req, res, next) {
+  const token = process.env.ADMIN_TOKEN;
+  if (!token) return next();
+  const provided = req.headers['x-admin-token'] || req.query.token;
+  if (provided !== token) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  next();
+}
 
 // Media Storage Directory for End-to-End Encrypted Blobs
 const MEDIA_DIR = path.join(__dirname, 'data', 'media');
@@ -26,54 +72,162 @@ if (!fs.existsSync(VAULT_MEDIA_DIR)) {
 }
 const VAULT_METADATA_FILE = path.join(__dirname, 'data', 'vault_metadata.json');
 
-// Memory store for Private Vault metadata: mobile -> Map<itemId, metadata>
+const db = getDb();
+
+// Memory caches backed by SQLite (users, devices, vault_items)
 const vaultRegistry = new Map();
+const activeClients = new Map();
+const registeredDevices = new Map();
+const registeredUsers = new Map();
 
-function loadVaultMetadata() {
-  try {
-    if (fs.existsSync(VAULT_METADATA_FILE)) {
-      const data = JSON.parse(fs.readFileSync(VAULT_METADATA_FILE, 'utf8'));
-      for (const [mobile, items] of Object.entries(data)) {
-        const itemMap = new Map();
-        if (Array.isArray(items)) {
-          for (const it of items) {
-            itemMap.set(it.id, it);
+function loadPersistentRegistries() {
+  // 1. One-time migration from legacy vault_metadata.json into SQLite vault_items
+  const migratedVault = db.prepare("SELECT value FROM meta WHERE key = 'migrated_vault_metadata'").get();
+  if (!migratedVault) {
+    const existingVaultCount = db.prepare('SELECT COUNT(*) AS cnt FROM vault_items').get().cnt;
+    if (existingVaultCount === 0 && fs.existsSync(VAULT_METADATA_FILE)) {
+      try {
+        const data = JSON.parse(fs.readFileSync(VAULT_METADATA_FILE, 'utf8'));
+        const insertItem = db.prepare(`
+          INSERT OR IGNORE INTO vault_items (
+            id, owner_mobile, uploader_device_id, media_type, file_name, file_size, duration_sec, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        db.transaction(() => {
+          for (const [mobile, items] of Object.entries(data)) {
+            if (!Array.isArray(items)) continue;
+            const normMobile = normalizePhone(mobile);
+            for (const it of items) {
+              insertItem.run(
+                it.id,
+                normalizePhone(it.ownerMobile || normMobile),
+                it.uploaderDeviceId || '',
+                it.mediaType === 'VIDEO' ? 'VIDEO' : 'IMAGE',
+                it.fileName || '',
+                it.fileSize || 0,
+                it.durationSec || 0,
+                it.createdAt || Date.now()
+              );
+            }
           }
-        }
-        vaultRegistry.set(normalizePhone(mobile), itemMap);
+        })();
+      } catch (e) {
+        console.error('[Vault] Error migrating vault metadata:', e.message);
       }
-      console.log(`[Vault] Loaded metadata for ${vaultRegistry.size} accounts`);
     }
-  } catch (e) {
-    console.error('[Vault] Error loading vault metadata:', e.message);
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_vault_metadata', '1')").run();
   }
+
+  // 2. Load vault_items into memory cache
+  for (const row of db.prepare('SELECT * FROM vault_items').all()) {
+    if (!vaultRegistry.has(row.owner_mobile)) {
+      vaultRegistry.set(row.owner_mobile, new Map());
+    }
+    vaultRegistry.get(row.owner_mobile).set(row.id, {
+      id: row.id,
+      ownerMobile: row.owner_mobile,
+      uploaderDeviceId: row.uploader_device_id || '',
+      mediaType: row.media_type,
+      fileName: row.file_name || '',
+      fileSize: row.file_size,
+      durationSec: row.duration_sec,
+      createdAt: row.created_at
+    });
+  }
+  console.log(`[Vault] Loaded SQLite metadata for ${vaultRegistry.size} accounts`);
+
+  // 3. Load users & devices into memory caches
+  for (const u of db.prepare('SELECT * FROM users').all()) {
+    registeredUsers.set(u.mobile, {
+      mobile: u.mobile,
+      nickname: u.nickname,
+      registeredAt: u.registered_at
+    });
+  }
+  for (const d of db.prepare('SELECT * FROM devices').all()) {
+    if (!registeredDevices.has(d.mobile)) {
+      registeredDevices.set(d.mobile, new Map());
+    }
+    registeredDevices.get(d.mobile).set(d.device_id, {
+      deviceId: d.device_id,
+      deviceName: d.device_name,
+      registeredAt: d.registered_at,
+      lastSeen: d.last_seen
+    });
+  }
+  console.log(`[SQLite] Loaded ${registeredUsers.size} users and ${registeredDevices.size} device groups`);
+}
+loadPersistentRegistries();
+
+function upsertUserRecord(user) {
+  registeredUsers.set(user.mobile, user);
+  db.prepare(`
+    INSERT INTO users (mobile, nickname, registered_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(mobile) DO UPDATE SET nickname = excluded.nickname
+  `).run(user.mobile, user.nickname, user.registeredAt);
 }
 
-function persistVaultMetadata() {
-  try {
-    const out = {};
-    for (const [mobile, itemMap] of vaultRegistry.entries()) {
-      out[mobile] = Array.from(itemMap.values());
-    }
-    fs.writeFileSync(VAULT_METADATA_FILE, JSON.stringify(out, null, 2), 'utf8');
-  } catch (e) {
-    console.error('[Vault] Error persisting vault metadata:', e.message);
+function upsertDeviceRecord(mobile, dev) {
+  if (!registeredDevices.has(mobile)) {
+    registeredDevices.set(mobile, new Map());
   }
+  registeredDevices.get(mobile).set(dev.deviceId, dev);
+  db.prepare(`
+    INSERT INTO devices (mobile, device_id, device_name, registered_at, last_seen)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(mobile, device_id) DO UPDATE SET
+      device_name = excluded.device_name,
+      last_seen = excluded.last_seen
+  `).run(mobile, dev.deviceId, dev.deviceName, dev.registeredAt, dev.lastSeen);
 }
-loadVaultMetadata();
+
+function deleteDeviceRecord(mobile, deviceId) {
+  const devMap = registeredDevices.get(mobile);
+  if (devMap) devMap.delete(deviceId);
+  db.prepare('DELETE FROM devices WHERE mobile = ? AND device_id = ?').run(mobile, deviceId);
+}
+
+function updateDeviceLastSeen(mobile, deviceId, timestamp) {
+  const devMap = registeredDevices.get(mobile);
+  if (devMap && devMap.has(deviceId)) {
+    devMap.get(deviceId).lastSeen = timestamp;
+  }
+  db.prepare('UPDATE devices SET last_seen = ? WHERE mobile = ? AND device_id = ?').run(timestamp, mobile, deviceId);
+}
+
+function insertVaultItemRecord(item) {
+  if (!vaultRegistry.has(item.ownerMobile)) {
+    vaultRegistry.set(item.ownerMobile, new Map());
+  }
+  vaultRegistry.get(item.ownerMobile).set(item.id, item);
+  db.prepare(`
+    INSERT OR REPLACE INTO vault_items (
+      id, owner_mobile, uploader_device_id, media_type, file_name, file_size, duration_sec, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    item.id,
+    item.ownerMobile,
+    item.uploaderDeviceId || '',
+    item.mediaType,
+    item.fileName || '',
+    item.fileSize,
+    item.durationSec || 0,
+    item.createdAt
+  );
+}
+
+function deleteVaultItemRecord(mobile, itemId) {
+  if (vaultRegistry.has(mobile)) {
+    vaultRegistry.get(mobile).delete(itemId);
+  }
+  db.prepare('DELETE FROM vault_items WHERE owner_mobile = ? AND id = ?').run(mobile, itemId);
+}
 
 // Render sets PORT automatically (e.g., 10000); default to 8080 locally
 const PORT = process.env.PORT || 8080;
 const server = http.createServer(app);
-const wss = new WebSocket.Server({ server });
-
-// Memory stores
-// activeClients: mobile -> Map<deviceId, { ws, deviceId, deviceName, nickname, lastSeen }>
-const activeClients = new Map();
-// registeredDevices: mobile -> Map<deviceId, { deviceId, deviceName, registeredAt, lastSeen }>
-const registeredDevices = new Map();
-// registeredUsers: mobile -> { mobile, nickname, registeredAt }
-const registeredUsers = new Map();
+const wss = new WebSocket.Server({ server, maxPayload: 2 * 1024 * 1024 });
 
 // Helper to get all active device sessions for a phone
 function getActiveDeviceSessions(phone) {
@@ -125,6 +279,37 @@ function getRegisteredDevicesList(phone, currentDeviceId = null) {
   return list;
 }
 
+// Helper to safely send JSON/text over WebSocket without throwing on closed sockets
+function safeWsSend(ws, payload) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    ws.send(serialized, (err) => {
+      if (err) {
+        console.error('[WS] Async send error:', err.message);
+      }
+    });
+    return true;
+  } catch (err) {
+    console.error('[WS] Send error:', err.message);
+    return false;
+  }
+}
+
+// Helper to get IDs of all registered devices for a phone
+function getRegisteredDeviceIds(phone) {
+  const norm = normalizePhone(phone);
+  const ids = [];
+  for (const [userMobile, deviceMap] of registeredDevices.entries()) {
+    if (phonesMatch(userMobile, norm)) {
+      for (const devId of deviceMap.keys()) {
+        ids.push(devId);
+      }
+    }
+  }
+  return ids;
+}
+
 // Helper to get IDs of devices that are currently offline
 function getOfflineDeviceIds(phone) {
   const norm = normalizePhone(phone);
@@ -169,7 +354,7 @@ function flushVaultForDevice(mobile, deviceId, ws) {
   if (queuedMessages.length > 0) {
     console.log(`[WS] Delivering ${queuedMessages.length} queued offline messages from encrypted vault to ${cleanMobile} (device: ${deviceId || 'any'})`);
     for (const queuedMsg of queuedMessages) {
-      ws.send(JSON.stringify(queuedMsg));
+      safeWsSend(ws, queuedMsg);
     }
   }
 
@@ -177,7 +362,7 @@ function flushVaultForDevice(mobile, deviceId, ws) {
   if (queuedStatuses.length > 0) {
     console.log(`[WS] Delivering ${queuedStatuses.length} queued status updates to ${cleanMobile} (device: ${deviceId || 'any'})`);
     for (const statusMsg of queuedStatuses) {
-      ws.send(JSON.stringify(statusMsg));
+      safeWsSend(ws, statusMsg);
     }
   }
 
@@ -185,7 +370,7 @@ function flushVaultForDevice(mobile, deviceId, ws) {
   if (queuedReactions.length > 0) {
     console.log(`[WS] Delivering ${queuedReactions.length} queued reaction updates to ${cleanMobile} (device: ${deviceId || 'any'})`);
     for (const reactionMsg of queuedReactions) {
-      ws.send(JSON.stringify(reactionMsg));
+      safeWsSend(ws, reactionMsg);
     }
   }
 
@@ -207,7 +392,7 @@ function flushVaultForMobile(mobile, targetWs = null) {
 app.get('/', (req, res) => {
   const host = req.headers.host || 'localhost:8080';
   const protocol = req.headers['x-forwarded-proto'] === 'https' ? 'wss' : 'ws';
-  const wsUrl = `${protocol}://${host}`;
+  const wsUrl = escapeHtml(`${protocol}://${host}`);
   const vaultStats = offlineStore.getStats();
 
   res.send(`<!DOCTYPE html>
@@ -342,7 +527,7 @@ app.post('/api/users/register', (req, res) => {
     nickname: nickname || `User-${cleanMobile.slice(-4)}`,
     registeredAt: Date.now()
   };
-  registeredUsers.set(cleanMobile, user);
+  upsertUserRecord(user);
   console.log(`[REST] User registered: ${user.mobile} (${user.nickname})`);
   res.json({ success: true, user });
 });
@@ -393,17 +578,16 @@ app.delete('/api/devices/:deviceId', (req, res) => {
     activeMap.delete(devId);
   }
 
-  // Remove from registered devices
-  const devMap = registeredDevices.get(norm);
-  if (devMap) devMap.delete(devId);
+  // Remove from registered devices (persisted in SQLite)
+  deleteDeviceRecord(norm, devId);
 
   // Broadcast update to remaining active devices
   const remaining = getActiveDeviceSessions(norm);
   for (const s of remaining) {
-    s.ws.send(JSON.stringify({
+    safeWsSend(s.ws, {
       type: 'DEVICE_LIST_UPDATE',
       linkedDevices: getRegisteredDevicesList(norm, s.deviceId)
-    }));
+    });
   }
 
   res.json({ success: true, remaining: getRegisteredDevicesList(norm) });
@@ -447,6 +631,14 @@ app.get('/api/media/:mediaId', (req, res) => {
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Cache-Control', 'public, max-age=86400');
   const stream = fs.createReadStream(filePath);
+  stream.on('error', (err) => {
+    console.error('[Media] Stream read error:', err.message);
+    if (!res.headersSent) res.status(500).json({ error: 'Failed to read media' });
+    else res.destroy();
+  });
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
   stream.pipe(res);
 });
 
@@ -504,11 +696,7 @@ app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' })
       createdAt: Date.now()
     };
 
-    if (!vaultRegistry.has(cleanMobile)) {
-      vaultRegistry.set(cleanMobile, new Map());
-    }
-    vaultRegistry.get(cleanMobile).set(itemId, item);
-    persistVaultMetadata();
+    insertVaultItemRecord(item);
 
     console.log(`[Vault] New item stored: ${itemId} (${item.mediaType}, ${item.fileSize} bytes) by ${cleanMobile} [Device: ${deviceId}]`);
 
@@ -570,18 +758,57 @@ app.get('/api/vault/media/:mediaId', (req, res) => {
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); // Zero persistence guarantee
 
-  if (range) {
-    const parts = range.replace(/bytes=/, "").split("-");
-    const start = parseInt(parts[0], 10);
-    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+  if (fileSize === 0) {
+    res.writeHead(200, {
+      'Content-Length': 0,
+      'Content-Type': 'application/octet-stream',
+    });
+    return res.end();
+  }
 
-    if (start >= fileSize || end >= fileSize) {
+  if (range) {
+    if (!range.startsWith('bytes=') || range.includes(',')) {
       res.setHeader('Content-Range', `bytes */${fileSize}`);
       return res.status(416).end();
     }
 
+    const parts = range.slice(6).split('-');
+    if (parts.length !== 2) {
+      res.setHeader('Content-Range', `bytes */${fileSize}`);
+      return res.status(416).end();
+    }
+
+    let start;
+    let end;
+    if (parts[0] === '') {
+      // Suffix byte range: bytes=-500
+      const suffixLen = Number(parts[1]);
+      if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+      start = Math.max(0, fileSize - suffixLen);
+      end = fileSize - 1;
+    } else {
+      start = Number(parts[0]);
+      end = parts[1] === '' ? fileSize - 1 : Number(parts[1]);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || start >= fileSize) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+      end = Math.min(end, fileSize - 1);
+    }
+
     const chunksize = (end - start) + 1;
     const file = fs.createReadStream(filePath, { start, end });
+    file.on('error', (err) => {
+      console.error('[Vault] Range stream error:', err.message);
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!file.destroyed) file.destroy();
+    });
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${fileSize}`,
       'Content-Length': chunksize,
@@ -589,11 +816,20 @@ app.get('/api/vault/media/:mediaId', (req, res) => {
     });
     file.pipe(res);
   } else {
+    const file = fs.createReadStream(filePath);
+    file.on('error', (err) => {
+      console.error('[Vault] Stream error:', err.message);
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!file.destroyed) file.destroy();
+    });
     res.writeHead(200, {
       'Content-Length': fileSize,
       'Content-Type': 'application/octet-stream',
     });
-    fs.createReadStream(filePath).pipe(res);
+    file.pipe(res);
   }
 });
 
@@ -613,33 +849,27 @@ app.delete('/api/vault/media/:mediaId', (req, res) => {
   }
 
   if (cleanMobile && vaultRegistry.has(cleanMobile)) {
-    vaultRegistry.get(cleanMobile).delete(sanitizedId);
-    persistVaultMetadata();
+    deleteVaultItemRecord(cleanMobile, sanitizedId);
 
     // Broadcast deletion to all linked devices
     const activeSessions = getActiveDeviceSessions(cleanMobile);
     for (const session of activeSessions) {
-      if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-        session.ws.send(JSON.stringify({
-          type: 'VAULT_ITEM_DELETED',
-          itemId: sanitizedId
-        }));
-      }
+      safeWsSend(session.ws, {
+        type: 'VAULT_ITEM_DELETED',
+        itemId: sanitizedId
+      });
     }
   } else {
     // Search all accounts if mobile not provided
     for (const [mob, itemMap] of vaultRegistry.entries()) {
       if (itemMap.has(sanitizedId)) {
-        itemMap.delete(sanitizedId);
-        persistVaultMetadata();
+        deleteVaultItemRecord(mob, sanitizedId);
         const activeSessions = getActiveDeviceSessions(mob);
         for (const session of activeSessions) {
-          if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-            session.ws.send(JSON.stringify({
-              type: 'VAULT_ITEM_DELETED',
-              itemId: sanitizedId
-            }));
-          }
+          safeWsSend(session.ws, {
+            type: 'VAULT_ITEM_DELETED',
+            itemId: sanitizedId
+          });
         }
         break;
       }
@@ -650,15 +880,15 @@ app.delete('/api/vault/media/:mediaId', (req, res) => {
 });
 
 // Vault diagnostic and manual flush endpoints
-app.get('/api/vault/pending', (req, res) => {
+app.get('/api/vault/pending', requireAdminTokenIfSet, (req, res) => {
   res.json(offlineStore.getPendingOverview());
 });
 
-app.get('/api/vault/all', (req, res) => {
+app.get('/api/vault/all', requireAdminTokenIfSet, (req, res) => {
   res.json(offlineStore.getAllMessagesOverview());
 });
 
-app.get('/api/vault/flush', (req, res) => {
+app.get('/api/vault/flush', requireAdminTokenIfSet, (req, res) => {
   let totalMessages = 0;
   let totalStatuses = 0;
   let totalReactions = 0;
@@ -694,11 +924,16 @@ wss.on('connection', (ws, req) => {
     try {
       const msg = JSON.parse(data.toString());
 
+      if (msg.type !== 'REGISTER' && msg.type !== 'PING' && !authenticatedMobile) {
+        safeWsSend(ws, { type: 'ERROR', message: 'Not registered. Send REGISTER first.' });
+        return;
+      }
+
       switch (msg.type) {
         case 'REGISTER': {
           const cleanMobile = normalizePhone(msg.mobile);
           if (!cleanMobile) {
-            ws.send(JSON.stringify({ type: 'ERROR', message: 'Invalid mobile number' }));
+            safeWsSend(ws, { type: 'ERROR', message: 'Invalid mobile number' });
             return;
           }
 
@@ -707,13 +942,9 @@ wss.on('connection', (ws, req) => {
           authenticatedMobile = cleanMobile;
           authenticatedDeviceId = deviceId;
 
-          // Register in registeredDevices
-          if (!registeredDevices.has(cleanMobile)) {
-            registeredDevices.set(cleanMobile, new Map());
-          }
-          const userDeviceMap = registeredDevices.get(cleanMobile);
-          const existingDev = userDeviceMap.get(deviceId) || {};
-          userDeviceMap.set(deviceId, {
+          // Register in registeredDevices (persisted in SQLite)
+          const existingDev = registeredDevices.get(cleanMobile)?.get(deviceId) || {};
+          upsertDeviceRecord(cleanMobile, {
             deviceId,
             deviceName,
             registeredAt: existingDev.registeredAt || Date.now(),
@@ -733,7 +964,7 @@ wss.on('connection', (ws, req) => {
           });
 
           if (!registeredUsers.has(cleanMobile)) {
-            registeredUsers.set(cleanMobile, {
+            upsertUserRecord({
               mobile: cleanMobile,
               nickname: msg.nickname || `User-${cleanMobile.slice(-4)}`,
               registeredAt: Date.now()
@@ -743,22 +974,22 @@ wss.on('connection', (ws, req) => {
           console.log(`[WS] Client registered: ${cleanMobile} [Device: ${deviceName} (${deviceId})]`);
           const linkedDevices = getRegisteredDevicesList(cleanMobile, deviceId);
 
-          ws.send(JSON.stringify({
+          safeWsSend(ws, {
             type: 'REGISTER_ACK',
             status: 'OK',
             mobile: cleanMobile,
             deviceId,
             linkedDevices
-          }));
+          });
 
           // Broadcast updated device list to all other active devices of this mobile
           const activeSessions = getActiveDeviceSessions(cleanMobile);
           for (const session of activeSessions) {
-            if (session.deviceId !== deviceId && session.ws.readyState === WebSocket.OPEN) {
-              session.ws.send(JSON.stringify({
+            if (session.deviceId !== deviceId) {
+              safeWsSend(session.ws, {
                 type: 'DEVICE_LIST_UPDATE',
                 linkedDevices: getRegisteredDevicesList(cleanMobile, session.deviceId)
-              }));
+              });
             }
           }
 
@@ -768,11 +999,15 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'SEND_MSG': {
-          const sender = normalizePhone(msg.sender || authenticatedMobile);
+          if (msg.sender && !phonesMatch(msg.sender, authenticatedMobile)) {
+            safeWsSend(ws, { type: 'ERROR', message: 'Sender mismatch with authenticated session' });
+            return;
+          }
+          const sender = authenticatedMobile;
           const recipient = normalizePhone(msg.recipient);
 
           if (!recipient || !sender) {
-            ws.send(JSON.stringify({ type: 'ERROR', message: 'Sender and recipient required' }));
+            safeWsSend(ws, { type: 'ERROR', message: 'Sender and recipient required' });
             return;
           }
 
@@ -787,7 +1022,7 @@ wss.on('connection', (ws, req) => {
           console.log(`[WS] Message ${messageId} (${messageType}${isHd ? ' [HD]' : ''}): ${sender} (${senderDeviceId}) -> ${recipient}`);
 
           // 1. Immediately acknowledge receipt to sender device (SENT status)
-          ws.send(JSON.stringify({
+          safeWsSend(ws, {
             type: 'MSG_ACK',
             id: messageId,
             status: 'SENT',
@@ -796,7 +1031,7 @@ wss.on('connection', (ws, req) => {
             mediaId,
             isHd,
             mediaSize
-          }));
+          });
 
           // 2. Self-Sync: Deliver MSG_SYNC to all OTHER active devices owned by the sender
           const senderSessions = getActiveDeviceSessions(sender);
@@ -854,27 +1089,20 @@ wss.on('connection', (ws, req) => {
 
           // 3. Multi-Device Fan-Out to Recipient
           const recipientSessions = getActiveDeviceSessions(recipient);
-          const recipientOfflineDevices = getOfflineDeviceIds(recipient);
-          const targetDevices = recipientOfflineDevices.length > 0 ? recipientOfflineDevices : null;
+          const allRecipientDevices = getRegisteredDeviceIds(recipient);
+          const targetDevices = allRecipientDevices.length > 0 ? allRecipientDevices : null;
 
-          // If recipient is online, first flush any older pending offline messages
+          // Deliver message in real-time to all active sessions of recipient
           if (recipientSessions.length > 0) {
             for (const rSession of recipientSessions) {
-              if (rSession.ws.readyState === WebSocket.OPEN) {
-                // First flush any previously queued vault messages for this recipient device
-                flushVaultForDevice(recipient, rSession.deviceId, rSession.ws);
-                // Deliver message in real-time
-                rSession.ws.send(JSON.stringify(relayPayload), (err) => {
-                  if (err) {
-                    console.error(`[WS] Failed to deliver real-time to ${recipient} (${rSession.deviceId}):`, err.message);
-                  }
-                });
+              if (rSession.ws && rSession.ws.readyState === WebSocket.OPEN) {
+                safeWsSend(rSession.ws, relayPayload);
                 console.log(`[WS] Dispatched in real-time to ${recipient} (Device: ${rSession.deviceId})`);
               }
             }
           }
 
-          // Always hold in encrypted offline store until acknowledged by recipient device
+          // Always hold in encrypted offline store until acknowledged by recipient device(s)
           // (Server will NEVER purge the message even after delivery)
           offlineStore.enqueueMessage(recipient, relayPayload, targetDevices);
           break;
@@ -944,12 +1172,12 @@ wss.on('connection', (ws, req) => {
             const isPending = offlineStore.hasPendingMessage(msgId);
             if (!isPending) {
               // Message has been delivered (no longer pending in offline store)
-              ws.send(JSON.stringify({
+              safeWsSend(ws, {
                 type: 'STATUS_UPDATE',
                 id: msgId,
                 status: 'DELIVERED',
                 from: msg.peerMobile || ''
-              }));
+              });
             }
           }
           break;
@@ -1020,14 +1248,14 @@ wss.on('connection', (ws, req) => {
               targetSession.ws.close(4001, 'Device unlinked by owner');
               activeMap.delete(targetDevId);
             }
-            registeredDevices.get(authenticatedMobile)?.delete(targetDevId);
+            deleteDeviceRecord(authenticatedMobile, targetDevId);
 
             const remainingSessions = getActiveDeviceSessions(authenticatedMobile);
             for (const s of remainingSessions) {
-              s.ws.send(JSON.stringify({
+              safeWsSend(s.ws, {
                 type: 'DEVICE_LIST_UPDATE',
                 linkedDevices: getRegisteredDevicesList(authenticatedMobile, s.deviceId)
-              }));
+              });
             }
           }
           break;
@@ -1082,33 +1310,30 @@ wss.on('connection', (ws, req) => {
           const cleanMobile = normalizePhone(msg.mobile || authenticatedMobile);
           const itemsMap = vaultRegistry.get(cleanMobile);
           const items = itemsMap ? Array.from(itemsMap.values()).sort((a, b) => b.createdAt - a.createdAt) : [];
-          ws.send(JSON.stringify({
+          safeWsSend(ws, {
             type: 'VAULT_ITEMS_LIST',
             items
-          }));
+          });
           break;
         }
 
         case 'DELETE_VAULT_ITEM': {
-          const itemId = msg.itemId;
+          const itemId = String(msg.itemId || '').replace(/[^a-zA-Z0-9_-]/g, '');
           const cleanMobile = normalizePhone(msg.mobile || authenticatedMobile);
           if (itemId && cleanMobile && vaultRegistry.has(cleanMobile)) {
             const itemMap = vaultRegistry.get(cleanMobile);
             if (itemMap.has(itemId)) {
-              itemMap.delete(itemId);
-              persistVaultMetadata();
+              deleteVaultItemRecord(cleanMobile, itemId);
               const filePath = path.join(VAULT_MEDIA_DIR, `${itemId}.enc`);
               if (fs.existsSync(filePath)) {
                 try { fs.unlinkSync(filePath); } catch (_) {}
               }
               const activeSessions = getActiveDeviceSessions(cleanMobile);
               for (const session of activeSessions) {
-                if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-                  session.ws.send(JSON.stringify({
-                    type: 'VAULT_ITEM_DELETED',
-                    itemId
-                  }));
-                }
+                safeWsSend(session.ws, {
+                  type: 'VAULT_ITEM_DELETED',
+                  itemId
+                });
               }
             }
           }
@@ -1116,7 +1341,7 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'PING': {
-          ws.send(JSON.stringify({ type: 'PONG' }));
+          safeWsSend(ws, { type: 'PONG' });
           break;
         }
 
@@ -1138,10 +1363,7 @@ wss.on('connection', (ws, req) => {
           activeClients.delete(authenticatedMobile);
         }
       }
-      const userDevMap = registeredDevices.get(authenticatedMobile);
-      if (userDevMap && userDevMap.has(authenticatedDeviceId)) {
-        userDevMap.get(authenticatedDeviceId).lastSeen = Date.now();
-      }
+      updateDeviceLastSeen(authenticatedMobile, authenticatedDeviceId, Date.now());
 
       // Broadcast update to remaining active devices
       const remaining = getActiveDeviceSessions(authenticatedMobile);
@@ -1190,9 +1412,10 @@ server.listen(PORT, '0.0.0.0', () => {
   const externalUrl = process.env.RENDER_EXTERNAL_URL || process.env.SERVER_URL;
   if (externalUrl && externalUrl.startsWith('http')) {
     const keepAliveEndpoint = `${externalUrl.replace(/\/$/, '')}/health`;
+    const transport = keepAliveEndpoint.startsWith('https://') ? https : http;
     console.log(`[KeepAlive] Registered Render self-ping keepalive target: ${keepAliveEndpoint}`);
     setInterval(() => {
-      const pingReq = http.get(keepAliveEndpoint, (res) => {
+      const pingReq = transport.get(keepAliveEndpoint, (res) => {
         res.resume();
       });
       pingReq.on('error', () => {});

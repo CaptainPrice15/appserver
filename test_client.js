@@ -4,9 +4,36 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const offlineStore = require('./offlineStore');
+const Database = require('better-sqlite3');
 
 const SERVER_URL = process.env.SERVER_URL || 'ws://localhost:8080';
-const VAULT_FILE = path.join(__dirname, 'data', 'offline_vault.json');
+const DB_FILE = path.join(__dirname, 'data', 'stealth_chat.db');
+
+function readVaultMessageFromDb(msgId, recipient = null) {
+  const db = new Database(DB_FILE, { readonly: true });
+  try {
+    const row = recipient
+      ? db.prepare('SELECT * FROM messages WHERE id = ? AND recipient = ?').get(msgId, recipient)
+      : db.prepare('SELECT * FROM messages WHERE id = ?').get(msgId);
+    if (!row) return undefined;
+    return {
+      ...row,
+      delivered: !!row.delivered,
+      envelope: JSON.parse(row.envelope_json)
+    };
+  } finally {
+    db.close();
+  }
+}
+
+function getAllVaultMessagesCountFromDb() {
+  const db = new Database(DB_FILE, { readonly: true });
+  try {
+    return db.prepare('SELECT COUNT(*) AS cnt FROM messages').get().cnt;
+  } finally {
+    db.close();
+  }
+}
 
 let spawnedServer = null;
 
@@ -148,24 +175,24 @@ async function runTestSuite() {
 
   console.log(' -> Alice sent 2 messages to offline Bob. Server acknowledged SENT.');
 
-  // Verify server encrypted store on disk
-  if (fs.existsSync(VAULT_FILE)) {
-    const vaultContent = fs.readFileSync(VAULT_FILE, 'utf8');
-    const parsedVault = JSON.parse(vaultContent);
+  // Verify server encrypted store on disk (SQLite DB)
+  if (fs.existsSync(DB_FILE)) {
+    const dbRawContent = fs.readFileSync(DB_FILE, 'utf8');
+    const totalCount = getAllVaultMessagesCountFromDb();
 
-    assert(parsedVault.messages.length >= 2, 'Vault must hold at least 2 offline messages');
+    assert(totalCount >= 2, 'Vault must hold at least 2 offline messages');
     
     // SECURITY AUDIT: Verify that plaintext secrets DO NOT appear anywhere on disk!
-    assert(!vaultContent.includes(secretText1), 'CRITICAL: Plaintext secretText1 MUST NOT leak to disk!');
-    assert(!vaultContent.includes(secretText2), 'CRITICAL: Plaintext secretText2 MUST NOT leak to disk!');
+    assert(!dbRawContent.includes(secretText1), 'CRITICAL: Plaintext secretText1 MUST NOT leak to disk!');
+    assert(!dbRawContent.includes(secretText2), 'CRITICAL: Plaintext secretText2 MUST NOT leak to disk!');
 
-    const record = parsedVault.messages.find(m => m.id === 'msg_offline_1');
+    const record = readVaultMessageFromDb('msg_offline_1');
     assert(record, 'Record for msg_offline_1 must exist in vault');
     assert(record.envelope.iv, 'Server envelope must contain cryptographic IV');
     assert(record.envelope.authTag, 'Server envelope must contain AES-GCM AuthTag');
     assert(record.envelope.ciphertext, 'Server envelope must contain AES-GCM ciphertext');
 
-    console.log(' -> PASSED: Server-Side Encryption Verified! Message held at rest is fully encrypted.');
+    console.log(' -> PASSED: Server-Side Encryption Verified! Message held at rest in SQLite is fully encrypted.');
     console.log(`    Vault Record Sample: ID=${record.id}, IV=${record.envelope.iv.substring(0, 8)}..., AuthTag=${record.envelope.authTag.substring(0, 8)}...`);
   }
 
@@ -600,11 +627,10 @@ async function runTestSuite() {
 
   // Verify server DID NOT PURGE the message!
   offlineStore.init();
-  const diskVault = JSON.parse(fs.readFileSync(VAULT_FILE, 'utf8'));
-  const storedRecord = diskVault.messages.find(m => m.id === 'msg_unsaved_test_2');
+  const storedRecord = readVaultMessageFromDb('msg_unsaved_test_2');
   assert(storedRecord !== undefined, 'CRITICAL: Server must NOT purge message after delivery! Record must remain in vault.');
   assert.strictEqual(storedRecord.delivered, true, 'Stored record must be marked delivered');
-  console.log(' -> PASSED: Server retained message in encrypted vault without purging!');
+  console.log(' -> PASSED: Server retained message in encrypted SQLite vault without purging!');
 
   phoneUnsavedA.close();
   phoneUnsavedB.close();
@@ -635,11 +661,10 @@ async function runTestSuite() {
 
   // Reload offline vault to verify disk persistence
   offlineStore.init();
-  let vaultAfterSend = JSON.parse(fs.readFileSync(VAULT_FILE, 'utf8'));
-  let undeliveredRecord = vaultAfterSend.messages.find(m => m.id === 'msg_undelivered_test_10' && m.recipient === '9876543210');
+  let undeliveredRecord = readVaultMessageFromDb('msg_undelivered_test_10', '9876543210');
   assert(undeliveredRecord !== undefined, 'Undelivered message must be stored in encrypted vault');
   assert.strictEqual(undeliveredRecord.delivered, false, 'Undelivered message must have delivered = false');
-  console.log(' -> PASSED: Undelivered message safely held in vault with delivered=false.');
+  console.log(' -> PASSED: Undelivered message safely held in SQLite vault with delivered=false.');
 
   // Recipient B connects, receives queued message, but DROPS connection before sending DELIVERED ack
   let clientB10 = await connectSocket(SERVER_URL);
@@ -666,11 +691,10 @@ async function runTestSuite() {
 
   // Check vault again: because no delivery receipt was received, message MUST STILL be undelivered and NOT purged!
   offlineStore.init();
-  let vaultAfterDrop = JSON.parse(fs.readFileSync(VAULT_FILE, 'utf8'));
-  let droppedRecord = vaultAfterDrop.messages.find(m => m.id === 'msg_undelivered_test_10' && m.recipient === '9876543210');
+  let droppedRecord = readVaultMessageFromDb('msg_undelivered_test_10', '9876543210');
   assert(droppedRecord !== undefined, 'CRITICAL: Undelivered message MUST NOT be purged after dropped socket!');
   assert.strictEqual(droppedRecord.delivered, false, 'Undelivered message must remain delivered=false when unacknowledged');
-  console.log(' -> PASSED: Server NEVER purges unacknowledged message; held permanently in vault.');
+  console.log(' -> PASSED: Server NEVER purges unacknowledged message; held permanently in SQLite vault.');
 
   // Recipient B comes back online and finally sends DELIVERED receipt
   let clientB10Reconnected = await connectSocket(SERVER_URL);
@@ -701,8 +725,7 @@ async function runTestSuite() {
 
   // Verify vault: now marked delivered, but STILL NEVER PURGED!
   offlineStore.init();
-  let vaultFinal = JSON.parse(fs.readFileSync(VAULT_FILE, 'utf8'));
-  let finalRecord = vaultFinal.messages.find(m => m.id === 'msg_undelivered_test_10' && m.recipient === '9876543210');
+  let finalRecord = readVaultMessageFromDb('msg_undelivered_test_10', '9876543210');
   assert(finalRecord !== undefined, 'CRITICAL: Server must retain message in vault even after delivery!');
   assert.strictEqual(finalRecord.delivered, true, 'Message is now marked delivered');
   console.log(' -> PASSED: Complete undelivered message lifecycle verified: NEVER purged at rest or in transit!');

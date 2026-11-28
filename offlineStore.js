@@ -1,139 +1,157 @@
 const fs = require('fs');
 const path = require('path');
 const cryptoVault = require('./cryptoVault');
+const { getDb } = require('./db');
 const { normalizePhone, phonesMatch } = require('./phoneUtils');
 
 const DATA_DIR = path.join(__dirname, 'data');
-const STORE_FILE = path.join(DATA_DIR, 'offline_vault.json');
-const BACKUP_FILE = path.join(DATA_DIR, 'offline_vault.json.bak');
-const TMP_FILE = path.join(DATA_DIR, 'offline_vault.tmp');
+const LEGACY_STORE_FILE = path.join(DATA_DIR, 'offline_vault.json');
 
 class OfflineStore {
   constructor() {
-    this.messages = [];
-    this.statuses = [];
-    this.reactions = [];
     this.initialized = false;
+    this.db = null;
     this.init();
   }
 
   init() {
-    try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-
-      if (fs.existsSync(STORE_FILE)) {
-        const raw = fs.readFileSync(STORE_FILE, 'utf8');
-        const data = JSON.parse(raw);
-        this.messages = Array.isArray(data.messages) ? data.messages : [];
-        this.statuses = Array.isArray(data.statuses) ? data.statuses : [];
-        this.reactions = Array.isArray(data.reactions) ? data.reactions : [];
-        console.log(`[OfflineStore] Loaded encrypted store: ${this.messages.length} messages, ${this.statuses.length} status receipts, ${this.reactions.length} reactions pending`);
-        // Sync backup copy
-        try { fs.copyFileSync(STORE_FILE, BACKUP_FILE); } catch (_) {}
-      } else if (fs.existsSync(BACKUP_FILE)) {
-        const raw = fs.readFileSync(BACKUP_FILE, 'utf8');
-        const data = JSON.parse(raw);
-        this.messages = Array.isArray(data.messages) ? data.messages : [];
-        this.statuses = Array.isArray(data.statuses) ? data.statuses : [];
-        this.reactions = Array.isArray(data.reactions) ? data.reactions : [];
-        console.log(`[OfflineStore] Recovered encrypted store from backup: ${this.messages.length} messages`);
-        this.save();
-      } else {
-        this.save();
-      }
-      this.initialized = true;
-    } catch (err) {
-      console.error('[OfflineStore] Failed to initialize from primary store, attempting backup:', err.message);
-      try {
-        if (fs.existsSync(BACKUP_FILE)) {
-          const raw = fs.readFileSync(BACKUP_FILE, 'utf8');
-          const data = JSON.parse(raw);
-          this.messages = Array.isArray(data.messages) ? data.messages : [];
-          this.statuses = Array.isArray(data.statuses) ? data.statuses : [];
-          this.reactions = Array.isArray(data.reactions) ? data.reactions : [];
-          console.log(`[OfflineStore] Successfully recovered ${this.messages.length} messages from backup.`);
-        } else {
-          this.messages = [];
-          this.statuses = [];
-          this.reactions = [];
-        }
-      } catch (backupErr) {
-        console.error('[OfflineStore] Backup recovery failed:', backupErr.message);
-        this.messages = [];
-        this.statuses = [];
-        this.reactions = [];
-      }
-      this.initialized = true;
-    }
+    this.db = getDb();
+    this.migrateLegacyJsonIfNeeded();
+    this.initialized = true;
+    const stats = this.getStats();
+    console.log(
+      `[OfflineStore] SQLite vault ready (WAL): ${stats.pendingMessagesCount} pending / ${stats.totalStoredMessagesCount} total messages retained, ${stats.pendingStatusesCount} status receipts, ${stats.pendingReactionsCount} reactions pending`
+    );
   }
 
-  save() {
+  migrateLegacyJsonIfNeeded() {
+    const alreadyMigrated = this.db
+      .prepare("SELECT value FROM meta WHERE key = 'migrated_offline_vault'")
+      .get();
+    if (alreadyMigrated) return;
+
+    const existingCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get().cnt;
+    if (existingCount === 0 && fs.existsSync(LEGACY_STORE_FILE)) {
+      try {
+        const raw = fs.readFileSync(LEGACY_STORE_FILE, 'utf8');
+        const data = JSON.parse(raw);
+        const messages = Array.isArray(data.messages) ? data.messages : [];
+        const statuses = Array.isArray(data.statuses) ? data.statuses : [];
+        const reactions = Array.isArray(data.reactions) ? data.reactions : [];
+
+        const insertMsg = this.db.prepare(`
+          INSERT OR IGNORE INTO messages (
+            id, recipient, raw_recipient, sender, timestamp, is_sync,
+            pending_device_ids, delivered_devices, delivered, delivered_at,
+            delivered_device_id, envelope_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+        const insertStatus = this.db.prepare(`
+          INSERT INTO statuses (target, raw_target, timestamp, pending_device_ids, envelope_json)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+        const insertReaction = this.db.prepare(`
+          INSERT INTO reactions (target, raw_target, timestamp, pending_device_ids, envelope_json)
+          VALUES (?, ?, ?, ?, ?)
+        `);
+
+        const runMigration = this.db.transaction(() => {
+          for (const m of messages) {
+            insertMsg.run(
+              m.id,
+              normalizePhone(m.recipient || m.rawRecipient || ''),
+              m.rawRecipient || m.recipient || '',
+              m.sender || '',
+              m.timestamp || Date.now(),
+              0,
+              Array.isArray(m.pendingDeviceIds) ? JSON.stringify(m.pendingDeviceIds) : null,
+              Array.isArray(m.deliveredDevices) ? JSON.stringify(m.deliveredDevices) : null,
+              m.delivered ? 1 : 0,
+              m.deliveredAt || null,
+              m.deliveredDeviceId || null,
+              JSON.stringify(m.envelope)
+            );
+          }
+          for (const s of statuses) {
+            insertStatus.run(
+              normalizePhone(s.target || s.rawTarget || ''),
+              s.rawTarget || s.target || '',
+              s.timestamp || Date.now(),
+              Array.isArray(s.pendingDeviceIds) ? JSON.stringify(s.pendingDeviceIds) : null,
+              JSON.stringify(s.envelope)
+            );
+          }
+          for (const r of reactions) {
+            insertReaction.run(
+              normalizePhone(r.target || r.rawTarget || ''),
+              r.rawTarget || r.target || '',
+              r.timestamp || Date.now(),
+              Array.isArray(r.pendingDeviceIds) ? JSON.stringify(r.pendingDeviceIds) : null,
+              JSON.stringify(r.envelope)
+            );
+          }
+        });
+        runMigration();
+        console.log(`[OfflineStore] Migrated ${messages.length} messages, ${statuses.length} statuses, ${reactions.length} reactions from legacy JSON to SQLite.`);
+      } catch (err) {
+        console.error('[OfflineStore] Legacy JSON migration warning:', err.message);
+      }
+    }
+
+    this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_offline_vault', '1')").run();
+  }
+
+  _parseJsonArray(str) {
+    if (!str) return null;
     try {
-      if (!fs.existsSync(DATA_DIR)) {
-        fs.mkdirSync(DATA_DIR, { recursive: true });
-      }
-
-      const payload = {
-        version: 1,
-        lastUpdated: Date.now(),
-        messages: this.messages,
-        statuses: this.statuses,
-        reactions: this.reactions
-      };
-
-      const jsonStr = JSON.stringify(payload, null, 2);
-      const uniqueTmp = path.join(DATA_DIR, `.offline_vault_${Date.now()}_${process.pid}_${Math.random().toString(36).substring(2, 7)}.tmp`);
-      try {
-        fs.writeFileSync(uniqueTmp, jsonStr, 'utf8');
-        fs.renameSync(uniqueTmp, STORE_FILE);
-      } catch (renameErr) {
-        // Fallback to direct atomic write on Windows
-        try { if (fs.existsSync(uniqueTmp)) fs.unlinkSync(uniqueTmp); } catch (_) {}
-        fs.writeFileSync(STORE_FILE, jsonStr, 'utf8');
-      }
-
-      // Update safety backup file to prevent loss of undelivered messages
-      try {
-        fs.copyFileSync(STORE_FILE, BACKUP_FILE);
-      } catch (_) {}
-    } catch (err) {
-      console.error('[OfflineStore] Error saving store to disk:', err.message);
+      const arr = JSON.parse(str);
+      return Array.isArray(arr) ? arr : null;
+    } catch {
+      return null;
     }
   }
 
   /**
    * Encrypts and holds a relay message for a recipient until delivery is confirmed.
-   * Prevents premature flushing so messages survive offline periods and server restarts.
+   * Guarantees: Undelivered messages are NEVER purged. Delivered messages are permanently retained at rest.
    */
   enqueueMessage(recipientMobile, relayPayload, targetDeviceIds = null) {
     try {
       const cleanMobile = normalizePhone(recipientMobile);
       const msgId = relayPayload.id || `msg_${Date.now()}`;
+      const isSync = relayPayload.type === 'MSG_SYNC' ? 1 : 0;
 
       // Avoid duplicate enqueue if already in vault for this recipient
-      const existingIdx = this.messages.findIndex(m => m.id === msgId && (phonesMatch(m.recipient, cleanMobile) || (m.rawRecipient && phonesMatch(m.rawRecipient, cleanMobile))));
-      if (existingIdx >= 0) {
+      const existingRows = this.db
+        .prepare('SELECT recipient, raw_recipient FROM messages WHERE id = ?')
+        .all(msgId);
+      if (existingRows.some(r => phonesMatch(r.recipient, cleanMobile) || (r.raw_recipient && phonesMatch(r.raw_recipient, cleanMobile)))) {
         return true;
       }
 
       const envelope = cryptoVault.encryptEnvelope(relayPayload);
-      const record = {
-        id: msgId,
-        recipient: cleanMobile,
-        rawRecipient: recipientMobile,
-        sender: relayPayload.sender || '',
-        timestamp: relayPayload.timestamp || Date.now(),
-        pendingDeviceIds: Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0 ? [...targetDeviceIds] : null,
-        delivered: false,
-        deliveredAt: null,
-        envelope
-      };
+      const pendingDevicesJson = Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0
+        ? JSON.stringify(targetDeviceIds)
+        : null;
 
-      this.messages.push(record);
-      this.save();
-      console.log(`[OfflineStore] Encrypted & stored offline message ${record.id} for ${cleanMobile} (devices: ${record.pendingDeviceIds ? record.pendingDeviceIds.join(',') : 'all'})`);
+      this.db.prepare(`
+        INSERT OR IGNORE INTO messages (
+          id, recipient, raw_recipient, sender, timestamp, is_sync,
+          pending_device_ids, delivered_devices, delivered, delivered_at,
+          delivered_device_id, envelope_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, ?)
+      `).run(
+        msgId,
+        cleanMobile,
+        recipientMobile,
+        relayPayload.sender || '',
+        relayPayload.timestamp || Date.now(),
+        isSync,
+        pendingDevicesJson,
+        JSON.stringify(envelope)
+      );
+
+      console.log(`[OfflineStore] Encrypted & stored offline message ${msgId} for ${cleanMobile} (devices: ${pendingDevicesJson || 'all'})`);
       return true;
     } catch (err) {
       console.error('[OfflineStore] Failed to enqueue message:', err.message);
@@ -143,35 +161,40 @@ class OfflineStore {
 
   /**
    * Retrieves and decrypts pending messages for a recipient without deleting them.
-   * Messages remain safely held in the encrypted vault until delivery is confirmed.
+   * Messages remain safely held in SQLite until delivery is confirmed.
    */
   getPendingMessages(recipientMobile, deviceId = null) {
     const toDeliver = [];
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE delivered = 0 ORDER BY timestamp ASC')
+      .all();
 
-    for (const record of this.messages) {
-      if (record.delivered) continue;
+    for (const row of rows) {
+      const isMatch = phonesMatch(row.recipient, recipientMobile) ||
+                      (row.raw_recipient && phonesMatch(row.raw_recipient, recipientMobile));
+      if (!isMatch) continue;
 
-      const isMatch = phonesMatch(record.recipient, recipientMobile) ||
-                      (record.rawRecipient && phonesMatch(record.rawRecipient, recipientMobile));
+      const pendingDeviceIds = this._parseJsonArray(row.pending_device_ids);
+      const deliveredDevices = this._parseJsonArray(row.delivered_devices);
 
-      if (isMatch) {
-        let shouldDeliver = false;
-        if (!deviceId || deviceId === 'default' || !record.pendingDeviceIds) {
-          shouldDeliver = true;
-        } else if (record.pendingDeviceIds.includes(deviceId)) {
-          shouldDeliver = true;
-        } else {
-          // Deliver to any authenticated active session belonging to this recipient
-          shouldDeliver = true;
-        }
+      if (deviceId && deliveredDevices && deliveredDevices.includes(deviceId)) {
+        continue;
+      }
 
-        if (shouldDeliver) {
-          try {
-            const decryptedPayload = cryptoVault.decryptEnvelope(record.envelope);
-            toDeliver.push(decryptedPayload);
-          } catch (err) {
-            console.error(`[OfflineStore] Decryption failed for message ${record.id}:`, err.message);
-          }
+      let shouldDeliver = false;
+      if (!deviceId || !pendingDeviceIds || pendingDeviceIds.includes(deviceId)) {
+        shouldDeliver = true;
+      } else if (!deliveredDevices || deliveredDevices.length === 0) {
+        shouldDeliver = true;
+      }
+
+      if (shouldDeliver) {
+        try {
+          const envelope = JSON.parse(row.envelope_json);
+          const decryptedPayload = cryptoVault.decryptEnvelope(envelope);
+          toDeliver.push(decryptedPayload);
+        } catch (err) {
+          console.error(`[OfflineStore] Decryption failed for message ${row.id}:`, err.message);
         }
       }
     }
@@ -185,82 +208,113 @@ class OfflineStore {
 
   /**
    * Confirms delivery of a message to the recipient's device.
-   * Marks the message as delivered so it is not re-sent, but holds it safely in the vault without purging.
-   * Guarantees: Undelivered messages are NEVER purged. Delivered messages are permanently retained at rest.
+   * Marks the message as delivered so it is not re-sent, but holds it safely in SQLite without purging.
    */
   acknowledgeDelivery(messageId, deviceId = null, recipientMobile = null) {
-    let acknowledged = false;
+    const rows = this.db.prepare('SELECT * FROM messages WHERE id = ?').all(messageId);
+    if (!rows || rows.length === 0) return false;
 
-    for (const record of this.messages) {
-      if (record.id === messageId) {
+    const updateStmt = this.db.prepare(`
+      UPDATE messages
+      SET pending_device_ids = ?,
+          delivered_devices = ?,
+          delivered = ?,
+          delivered_at = ?,
+          delivered_device_id = ?
+      WHERE id = ? AND recipient = ?
+    `);
+
+    let anyUpdated = false;
+    this.db.transaction(() => {
+      for (const row of rows) {
         if (recipientMobile) {
-          const isMatch = phonesMatch(record.recipient, recipientMobile) ||
-                          (record.rawRecipient && phonesMatch(record.rawRecipient, recipientMobile));
+          const isMatch = phonesMatch(row.recipient, recipientMobile) ||
+                          (row.raw_recipient && phonesMatch(row.raw_recipient, recipientMobile));
           if (!isMatch) continue;
         }
 
-        if (record.pendingDeviceIds && deviceId && record.pendingDeviceIds.length > 1) {
-          record.pendingDeviceIds = record.pendingDeviceIds.filter(id => id !== deviceId);
-          record.deliveredDevices = record.deliveredDevices || [];
-          if (!record.deliveredDevices.includes(deviceId)) {
-            record.deliveredDevices.push(deviceId);
+        let pendingDeviceIds = this._parseJsonArray(row.pending_device_ids);
+        let deliveredDevices = this._parseJsonArray(row.delivered_devices) || [];
+        let delivered = row.delivered;
+        let deliveredAt = row.delivered_at;
+        let deliveredDeviceId = row.delivered_device_id;
+
+        if (pendingDeviceIds && deviceId) {
+          if (!deliveredDevices.includes(deviceId)) {
+            deliveredDevices.push(deviceId);
+          }
+          if (pendingDeviceIds.includes(deviceId)) {
+            pendingDeviceIds = pendingDeviceIds.filter(id => id !== deviceId);
+            if (pendingDeviceIds.length === 0) {
+              delivered = 1;
+              deliveredAt = Date.now();
+              deliveredDeviceId = deviceId;
+              pendingDeviceIds = null;
+            }
+          } else if (pendingDeviceIds.length <= 1) {
+            delivered = 1;
+            deliveredAt = Date.now();
+            deliveredDeviceId = deviceId;
+            pendingDeviceIds = null;
           }
         } else {
-          record.delivered = true;
-          record.deliveredAt = Date.now();
-          record.deliveredDeviceId = deviceId;
-          record.pendingDeviceIds = null;
-          acknowledged = true;
+          if (deviceId && !deliveredDevices.includes(deviceId)) {
+            deliveredDevices.push(deviceId);
+          }
+          delivered = 1;
+          deliveredAt = Date.now();
+          deliveredDeviceId = deviceId;
+          pendingDeviceIds = null;
         }
-      }
-    }
 
-    if (acknowledged) {
-      this.save();
+        updateStmt.run(
+          pendingDeviceIds ? JSON.stringify(pendingDeviceIds) : null,
+          deliveredDevices.length > 0 ? JSON.stringify(deliveredDevices) : null,
+          delivered,
+          deliveredAt,
+          deliveredDeviceId,
+          row.id,
+          row.recipient
+        );
+        anyUpdated = true;
+      }
+    })();
+
+    if (anyUpdated) {
       console.log(`[OfflineStore] Confirmed delivery of message ${messageId} to device ${deviceId || 'any'}. Safely retained in encrypted vault (server does NOT purge).`);
     }
-
-    return acknowledged;
+    return anyUpdated;
   }
 
-  /**
-   * Checks if a message is currently pending in the offline vault
-   */
   hasPendingMessage(messageId, recipientMobile = null) {
-    return this.messages.some(m => {
-      if (m.id !== messageId || m.delivered) return false;
-      if (recipientMobile) {
-        return phonesMatch(m.recipient, recipientMobile) ||
-               (m.rawRecipient && phonesMatch(m.rawRecipient, recipientMobile));
-      }
-      return true;
-    });
+    const rows = this.db
+      .prepare('SELECT recipient, raw_recipient FROM messages WHERE id = ? AND is_sync = 0 AND delivered = 0')
+      .all(messageId);
+    if (!rows || rows.length === 0) return false;
+    if (recipientMobile) {
+      return rows.some(row =>
+        phonesMatch(row.recipient, recipientMobile) ||
+        (row.raw_recipient && phonesMatch(row.raw_recipient, recipientMobile))
+      );
+    }
+    return true;
   }
 
-  /**
-   * Backward-compatible alias for retrieving pending messages
-   */
   dequeueMessages(recipientMobile, deviceId = null) {
     return this.getPendingMessages(recipientMobile, deviceId);
   }
 
-  /**
-   * Encrypts and holds a status update (delivery/read receipt) for an offline target
-   */
   enqueueStatus(targetMobile, statusPayload, targetDeviceIds = null) {
     try {
       const cleanMobile = normalizePhone(targetMobile);
       const envelope = cryptoVault.encryptEnvelope(statusPayload);
-      const record = {
-        target: cleanMobile,
-        rawTarget: targetMobile,
-        timestamp: Date.now(),
-        pendingDeviceIds: Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0 ? [...targetDeviceIds] : null,
-        envelope
-      };
-
-      this.statuses.push(record);
-      this.save();
+      const pendingJson = Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0
+        ? JSON.stringify(targetDeviceIds)
+        : null;
+      this.db.prepare(`
+        INSERT INTO statuses (target, raw_target, timestamp, pending_device_ids, envelope_json)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(cleanMobile, targetMobile, Date.now(), pendingJson, JSON.stringify(envelope));
       return true;
     } catch (err) {
       console.error('[OfflineStore] Failed to enqueue status:', err.message);
@@ -268,69 +322,21 @@ class OfflineStore {
     }
   }
 
-  /**
-   * Retrieves, decrypts, and removes pending status updates for a target device
-   */
   dequeueStatuses(targetMobile, deviceId = null) {
-    const toDeliver = [];
-    const remaining = [];
-
-    for (const record of this.statuses) {
-      const isMatch = phonesMatch(record.target, targetMobile) ||
-                      (record.rawTarget && phonesMatch(record.rawTarget, targetMobile));
-
-      if (isMatch) {
-        let shouldDeliver = false;
-        if (!deviceId || deviceId === 'default' || !record.pendingDeviceIds) {
-          shouldDeliver = true;
-          record.pendingDeviceIds = null;
-        } else if (record.pendingDeviceIds.includes(deviceId)) {
-          shouldDeliver = true;
-          record.pendingDeviceIds = record.pendingDeviceIds.filter(id => id !== deviceId);
-        }
-
-        if (shouldDeliver) {
-          try {
-            const decryptedPayload = cryptoVault.decryptEnvelope(record.envelope);
-            toDeliver.push(decryptedPayload);
-          } catch (err) {
-            console.error(`[OfflineStore] Decryption failed for status record:`, err.message);
-          }
-        }
-
-        if (record.pendingDeviceIds && record.pendingDeviceIds.length > 0) {
-          remaining.push(record);
-        }
-      } else {
-        remaining.push(record);
-      }
-    }
-
-    if (toDeliver.length > 0 || remaining.length !== this.statuses.length) {
-      this.statuses = remaining;
-      this.save();
-    }
-
-    return toDeliver;
+    return this._dequeueQueueTable('statuses', targetMobile, deviceId);
   }
 
-  /**
-   * Encrypts and holds a reaction update for an offline target
-   */
   enqueueReaction(targetMobile, reactionPayload, targetDeviceIds = null) {
     try {
       const cleanMobile = normalizePhone(targetMobile);
       const envelope = cryptoVault.encryptEnvelope(reactionPayload);
-      const record = {
-        target: cleanMobile,
-        rawTarget: targetMobile,
-        timestamp: Date.now(),
-        pendingDeviceIds: Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0 ? [...targetDeviceIds] : null,
-        envelope
-      };
-
-      this.reactions.push(record);
-      this.save();
+      const pendingJson = Array.isArray(targetDeviceIds) && targetDeviceIds.length > 0
+        ? JSON.stringify(targetDeviceIds)
+        : null;
+      this.db.prepare(`
+        INSERT INTO reactions (target, raw_target, timestamp, pending_device_ids, envelope_json)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(cleanMobile, targetMobile, Date.now(), pendingJson, JSON.stringify(envelope));
       console.log(`[OfflineStore] Encrypted & queued offline reaction for ${cleanMobile} (msg ${reactionPayload.id}: ${reactionPayload.reaction})`);
       return true;
     } catch (err) {
@@ -339,110 +345,118 @@ class OfflineStore {
     }
   }
 
-  /**
-   * Retrieves, decrypts, and removes pending reactions for a target device
-   */
   dequeueReactions(targetMobile, deviceId = null) {
+    return this._dequeueQueueTable('reactions', targetMobile, deviceId);
+  }
+
+  _dequeueQueueTable(tableName, targetMobile, deviceId) {
     const toDeliver = [];
-    const remaining = [];
+    const rows = this.db.prepare(`SELECT * FROM ${tableName} ORDER BY seq ASC`).all();
+    const deleteStmt = this.db.prepare(`DELETE FROM ${tableName} WHERE seq = ?`);
+    const updateStmt = this.db.prepare(`UPDATE ${tableName} SET pending_device_ids = ? WHERE seq = ?`);
 
-    for (const record of this.reactions) {
-      const isMatch = phonesMatch(record.target, targetMobile) ||
-                      (record.rawTarget && phonesMatch(record.rawTarget, targetMobile));
+    const runDequeue = this.db.transaction(() => {
+      for (const row of rows) {
+        const isMatch = phonesMatch(row.target, targetMobile) ||
+                        (row.raw_target && phonesMatch(row.raw_target, targetMobile));
+        if (!isMatch) continue;
 
-      if (isMatch) {
+        let pendingDeviceIds = this._parseJsonArray(row.pending_device_ids);
         let shouldDeliver = false;
-        if (!deviceId || deviceId === 'default' || !record.pendingDeviceIds) {
+        if (!deviceId || deviceId === 'default' || !pendingDeviceIds) {
           shouldDeliver = true;
-          record.pendingDeviceIds = null;
-        } else if (record.pendingDeviceIds.includes(deviceId)) {
+          pendingDeviceIds = null;
+        } else if (pendingDeviceIds.includes(deviceId)) {
           shouldDeliver = true;
-          record.pendingDeviceIds = record.pendingDeviceIds.filter(id => id !== deviceId);
+          pendingDeviceIds = pendingDeviceIds.filter(id => id !== deviceId);
         }
 
         if (shouldDeliver) {
           try {
-            const decryptedPayload = cryptoVault.decryptEnvelope(record.envelope);
+            const envelope = JSON.parse(row.envelope_json);
+            const decryptedPayload = cryptoVault.decryptEnvelope(envelope);
             toDeliver.push(decryptedPayload);
           } catch (err) {
-            console.error(`[OfflineStore] Decryption failed for reaction record:`, err.message);
+            console.error(`[OfflineStore] Decryption failed for ${tableName} record:`, err.message);
+          }
+
+          if (pendingDeviceIds && pendingDeviceIds.length > 0) {
+            updateStmt.run(JSON.stringify(pendingDeviceIds), row.seq);
+          } else {
+            deleteStmt.run(row.seq);
           }
         }
-
-        if (record.pendingDeviceIds && record.pendingDeviceIds.length > 0) {
-          remaining.push(record);
-        }
-      } else {
-        remaining.push(record);
       }
-    }
-
-    if (toDeliver.length > 0 || remaining.length !== this.reactions.length) {
-      this.reactions = remaining;
-      this.save();
-    }
-
+    });
+    runDequeue();
     return toDeliver;
   }
 
   getStats() {
-    const pendingMessages = this.messages.filter(m => !m.delivered);
-    const uniqueRecipients = new Set(pendingMessages.map(m => m.recipient));
+    const total = this.db.prepare('SELECT COUNT(*) AS cnt FROM messages').get().cnt;
+    const pending = this.db.prepare('SELECT COUNT(*) AS cnt FROM messages WHERE delivered = 0').get().cnt;
+    const recipients = this.db.prepare('SELECT COUNT(DISTINCT recipient) AS cnt FROM messages WHERE delivered = 0').get().cnt;
+    const pendingStatuses = this.db.prepare('SELECT COUNT(*) AS cnt FROM statuses').get().cnt;
+    const pendingReactions = this.db.prepare('SELECT COUNT(*) AS cnt FROM reactions').get().cnt;
     return {
-      totalStoredMessagesCount: this.messages.length,
-      pendingMessagesCount: pendingMessages.length,
-      deliveredMessagesCount: this.messages.length - pendingMessages.length,
-      pendingStatusesCount: this.statuses.length,
-      pendingReactionsCount: this.reactions.length,
-      pendingRecipientsCount: uniqueRecipients.size
+      totalStoredMessagesCount: total,
+      pendingMessagesCount: pending,
+      deliveredMessagesCount: total - pending,
+      pendingStatusesCount: pendingStatuses,
+      pendingReactionsCount: pendingReactions,
+      pendingRecipientsCount: recipients
     };
   }
 
   getPendingOverview() {
-    const pending = this.messages.filter(m => !m.delivered);
-    return {
-      messages: pending.map(m => ({
+    const messages = this.db
+      .prepare('SELECT id, recipient, raw_recipient, sender, timestamp, delivered FROM messages WHERE delivered = 0 ORDER BY timestamp ASC')
+      .all()
+      .map(m => ({
         id: m.id,
         recipient: m.recipient,
-        rawRecipient: m.rawRecipient,
+        rawRecipient: m.raw_recipient,
         sender: m.sender,
         timestamp: m.timestamp,
-        delivered: m.delivered
-      })),
-      statuses: this.statuses.map(s => ({
-        target: s.target,
-        rawTarget: s.rawTarget,
-        timestamp: s.timestamp
-      })),
-      reactions: this.reactions.map(r => ({
-        target: r.target,
-        rawTarget: r.rawTarget,
-        timestamp: r.timestamp
-      }))
-    };
+        delivered: !!m.delivered
+      }));
+    const statuses = this.db
+      .prepare('SELECT target, raw_target, timestamp FROM statuses ORDER BY seq ASC')
+      .all()
+      .map(s => ({ target: s.target, rawTarget: s.raw_target, timestamp: s.timestamp }));
+    const reactions = this.db
+      .prepare('SELECT target, raw_target, timestamp FROM reactions ORDER BY seq ASC')
+      .all()
+      .map(r => ({ target: r.target, rawTarget: r.raw_target, timestamp: r.timestamp }));
+    return { messages, statuses, reactions };
   }
 
   getAllMessagesOverview() {
+    const rows = this.db
+      .prepare('SELECT id, recipient, raw_recipient, sender, timestamp, delivered, delivered_at, delivered_device_id FROM messages ORDER BY timestamp ASC')
+      .all();
     return {
-      totalMessages: this.messages.length,
-      messages: this.messages.map(m => ({
+      totalMessages: rows.length,
+      messages: rows.map(m => ({
         id: m.id,
         recipient: m.recipient,
-        rawRecipient: m.rawRecipient,
+        rawRecipient: m.raw_recipient,
         sender: m.sender,
         timestamp: m.timestamp,
         delivered: !!m.delivered,
-        deliveredAt: m.deliveredAt || null,
-        deliveredDeviceId: m.deliveredDeviceId || null
+        deliveredAt: m.delivered_at || null,
+        deliveredDeviceId: m.delivered_device_id || null
       }))
     };
   }
 
   clearAll() {
-    this.messages = [];
-    this.statuses = [];
-    this.reactions = [];
-    this.save();
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM messages').run();
+      this.db.prepare('DELETE FROM statuses').run();
+      this.db.prepare('DELETE FROM reactions').run();
+      this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('migrated_offline_vault', '1')").run();
+    })();
   }
 }
 
