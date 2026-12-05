@@ -921,6 +921,7 @@ wss.on('connection', (ws, req) => {
   console.log(`[WS] New client connection from ${req.socket.remoteAddress}`);
 
   ws.on('message', (data) => {
+    ws.isAlive = true;
     try {
       const msg = JSON.parse(data.toString());
 
@@ -1117,9 +1118,9 @@ wss.on('connection', (ws, req) => {
             from: authenticatedMobile
           };
 
-          // Acknowledge delivery in offline vault if DELIVERED or READ (marked delivered without purging; undelivered messages are never purged)
+          // Acknowledge delivery/read in offline vault (marked delivered/read without purging)
           if (msg.status === 'DELIVERED' || msg.status === 'READ') {
-            offlineStore.acknowledgeDelivery(msg.id, authenticatedDeviceId, authenticatedMobile);
+            offlineStore.acknowledgeDelivery(msg.id, authenticatedDeviceId, authenticatedMobile, msg.status);
           }
 
           // 1. Deliver to all online devices of the target sender
@@ -1132,7 +1133,7 @@ wss.on('connection', (ws, req) => {
                 tSession.ws.send(JSON.stringify(statusPayload), (err) => {
                   if (err) {
                     console.error(`[WS] Failed to deliver status update to ${target}:`, err.message);
-                    offlineStore.enqueueStatus(target, statusPayload);
+                    offlineStore.enqueueStatus(target, statusPayload, [tSession.deviceId]);
                   }
                 });
                 deliveredToActiveSender = true;
@@ -1166,16 +1167,15 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'SYNC_STATUS': {
-          // Sender querying delivery status for messages currently in SENT state
+          // Sender querying delivery/read status for messages currently in SENT or DELIVERED state
           const messageIds = Array.isArray(msg.ids) ? msg.ids : [];
           for (const msgId of messageIds) {
-            const isPending = offlineStore.hasPendingMessage(msgId);
-            if (!isPending) {
-              // Message has been delivered (no longer pending in offline store)
+            const state = offlineStore.getMessageDeliveryState(msgId);
+            if (state === 'READ' || state === 'DELIVERED') {
               safeWsSend(ws, {
                 type: 'STATUS_UPDATE',
                 id: msgId,
-                status: 'DELIVERED',
+                status: state,
                 from: msg.peerMobile || ''
               });
             }
@@ -1355,8 +1355,14 @@ wss.on('connection', (ws, req) => {
 
   ws.on('close', () => {
     if (authenticatedMobile && authenticatedDeviceId) {
-      console.log(`[WS] Device disconnected: ${authenticatedMobile} (${authenticatedDeviceId})`);
       const userActiveMap = activeClients.get(authenticatedMobile);
+      const currentEntry = userActiveMap ? userActiveMap.get(authenticatedDeviceId) : null;
+      if (currentEntry && currentEntry.ws !== ws) {
+        // A newer socket for this device already replaced this closing socket; do not clobber it
+        return;
+      }
+
+      console.log(`[WS] Device disconnected: ${authenticatedMobile} (${authenticatedDeviceId})`);
       if (userActiveMap) {
         userActiveMap.delete(authenticatedDeviceId);
         if (userActiveMap.size === 0) {

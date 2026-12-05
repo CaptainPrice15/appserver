@@ -207,20 +207,22 @@ class OfflineStore {
   }
 
   /**
-   * Confirms delivery of a message to the recipient's device.
-   * Marks the message as delivered so it is not re-sent, but holds it safely in SQLite without purging.
+   * Confirms delivery (or read) of a message to the recipient's device.
+   * Marks the message as delivered/read so it is not re-sent, while retaining it in SQLite without purging.
    */
-  acknowledgeDelivery(messageId, deviceId = null, recipientMobile = null) {
+  acknowledgeDelivery(messageId, deviceId = null, recipientMobile = null, status = 'DELIVERED') {
     const rows = this.db.prepare('SELECT * FROM messages WHERE id = ?').all(messageId);
     if (!rows || rows.length === 0) return false;
 
+    const isRead = status === 'READ';
     const updateStmt = this.db.prepare(`
       UPDATE messages
       SET pending_device_ids = ?,
           delivered_devices = ?,
           delivered = ?,
           delivered_at = ?,
-          delivered_device_id = ?
+          delivered_device_id = ?,
+          read_at = ?
       WHERE id = ? AND recipient = ?
     `);
 
@@ -238,6 +240,11 @@ class OfflineStore {
         let delivered = row.delivered;
         let deliveredAt = row.delivered_at;
         let deliveredDeviceId = row.delivered_device_id;
+        let readAt = row.read_at || null;
+
+        if (isRead && !readAt && !row.is_sync) {
+          readAt = Date.now();
+        }
 
         if (pendingDeviceIds && deviceId) {
           if (!deliveredDevices.includes(deviceId)) {
@@ -247,13 +254,13 @@ class OfflineStore {
             pendingDeviceIds = pendingDeviceIds.filter(id => id !== deviceId);
             if (pendingDeviceIds.length === 0) {
               delivered = 1;
-              deliveredAt = Date.now();
+              deliveredAt = deliveredAt || Date.now();
               deliveredDeviceId = deviceId;
               pendingDeviceIds = null;
             }
           } else if (pendingDeviceIds.length <= 1) {
             delivered = 1;
-            deliveredAt = Date.now();
+            deliveredAt = deliveredAt || Date.now();
             deliveredDeviceId = deviceId;
             pendingDeviceIds = null;
           }
@@ -262,7 +269,7 @@ class OfflineStore {
             deliveredDevices.push(deviceId);
           }
           delivered = 1;
-          deliveredAt = Date.now();
+          deliveredAt = deliveredAt || Date.now();
           deliveredDeviceId = deviceId;
           pendingDeviceIds = null;
         }
@@ -273,6 +280,7 @@ class OfflineStore {
           delivered,
           deliveredAt,
           deliveredDeviceId,
+          readAt,
           row.id,
           row.recipient
         );
@@ -281,9 +289,19 @@ class OfflineStore {
     })();
 
     if (anyUpdated) {
-      console.log(`[OfflineStore] Confirmed delivery of message ${messageId} to device ${deviceId || 'any'}. Safely retained in encrypted vault (server does NOT purge).`);
+      console.log(`[OfflineStore] Confirmed ${status} of message ${messageId} to device ${deviceId || 'any'}. Safely retained in encrypted vault (server does NOT purge).`);
     }
     return anyUpdated;
+  }
+
+  getMessageDeliveryState(messageId) {
+    const rows = this.db
+      .prepare('SELECT delivered, read_at FROM messages WHERE id = ? AND is_sync = 0')
+      .all(messageId);
+    if (!rows || rows.length === 0) return null;
+    if (rows.some(r => !!r.read_at)) return 'READ';
+    if (rows.some(r => !!r.delivered)) return 'DELIVERED';
+    return 'SENT';
   }
 
   hasPendingMessage(messageId, recipientMobile = null) {

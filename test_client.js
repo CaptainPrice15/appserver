@@ -734,6 +734,99 @@ async function runTestSuite() {
   clientB10Reconnected.close();
   await sleep(300);
 
+  // -------------------------------------------------------------
+  // Test 11: Offline Sender Receives Queued DELIVERED & READ Receipts on Reconnect + SYNC_STATUS
+  // -------------------------------------------------------------
+  console.log('\n[Test 11] Testing Receipt Delivery Back to Sender Once Sender Comes Online...');
+  let sender11 = await connectSocket(SERVER_URL);
+  let recipient11 = await connectSocket(SERVER_URL);
+
+  sender11.send(JSON.stringify({
+    type: 'REGISTER',
+    mobile: '9111111111',
+    nickname: 'Sender11',
+    deviceId: 'dev_sender_11'
+  }));
+  recipient11.send(JSON.stringify({
+    type: 'REGISTER',
+    mobile: '9222222222',
+    nickname: 'Recipient11',
+    deviceId: 'dev_recip_11'
+  }));
+  await sleep(300);
+
+  let recip11Received = false;
+  recipient11.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.type === 'MSG_RELAY' && msg.id === 'msg_receipt_test_11') {
+      recip11Received = true;
+    }
+  });
+
+  // Sender sends message then immediately goes offline before recipient acks
+  sender11.send(JSON.stringify({
+    type: 'SEND_MSG',
+    id: 'msg_receipt_test_11',
+    sender: '9111111111',
+    recipient: '9222222222',
+    text: 'ReceiptWhileSenderOffline',
+    senderDeviceId: 'dev_sender_11'
+  }));
+  await sleep(250);
+  assert(recip11Received, 'Recipient11 must receive message');
+
+  sender11.close();
+  await sleep(250);
+
+  // Recipient sends DELIVERED and READ while sender is offline
+  recipient11.send(JSON.stringify({
+    type: 'STATUS_UPDATE',
+    id: 'msg_receipt_test_11',
+    status: 'DELIVERED',
+    to: '9111111111'
+  }));
+  recipient11.send(JSON.stringify({
+    type: 'STATUS_UPDATE',
+    id: 'msg_receipt_test_11',
+    status: 'READ',
+    to: '9111111111'
+  }));
+  await sleep(350);
+
+  // Sender comes back online
+  let sender11Statuses = [];
+  sender11 = await connectSocket(SERVER_URL);
+  sender11.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.type === 'STATUS_UPDATE' && msg.id === 'msg_receipt_test_11') {
+      sender11Statuses.push(msg.status);
+    }
+  });
+  sender11.send(JSON.stringify({
+    type: 'REGISTER',
+    mobile: '9111111111',
+    nickname: 'Sender11',
+    deviceId: 'dev_sender_11'
+  }));
+  await sleep(500);
+
+  assert(sender11Statuses.includes('DELIVERED'), 'Reconnected sender must receive queued DELIVERED receipt');
+  assert(sender11Statuses.includes('READ'), 'Reconnected sender must receive queued READ receipt');
+
+  // Verify SYNC_STATUS also reconciles READ state accurately
+  sender11Statuses = [];
+  sender11.send(JSON.stringify({
+    type: 'SYNC_STATUS',
+    ids: ['msg_receipt_test_11']
+  }));
+  await sleep(300);
+  assert(sender11Statuses.includes('READ'), 'SYNC_STATUS must report READ state after message has been read');
+  console.log(' -> PASSED: Queued DELIVERED/READ receipts and SYNC_STATUS reconciliation verified!');
+
+  sender11.close();
+  recipient11.close();
+  await sleep(300);
+
   if (spawnedServer) {
     spawnedServer.kill();
   }

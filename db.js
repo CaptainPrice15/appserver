@@ -37,6 +37,7 @@ function getDb() {
       delivered INTEGER NOT NULL DEFAULT 0,
       delivered_at INTEGER,
       delivered_device_id TEXT,
+      read_at INTEGER,
       envelope_json TEXT NOT NULL,
       PRIMARY KEY (id, recipient)
     );
@@ -44,6 +45,14 @@ function getDb() {
     CREATE INDEX IF NOT EXISTS idx_messages_delivered ON messages (delivered, timestamp);
     CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages (recipient, delivered);
     CREATE INDEX IF NOT EXISTS idx_messages_id_sync ON messages (id, is_sync, delivered);
+  `);
+
+  // Safe migration for existing databases missing read_at
+  try {
+    db.exec('ALTER TABLE messages ADD COLUMN read_at INTEGER');
+  } catch (_) {}
+
+  db.exec(`
 
     CREATE TABLE IF NOT EXISTS statuses (
       seq INTEGER PRIMARY KEY AUTOINCREMENT,
