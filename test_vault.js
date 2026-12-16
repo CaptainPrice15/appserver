@@ -1,5 +1,6 @@
 const WebSocket = require('ws');
 const assert = require('assert');
+const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const { spawn } = require('child_process');
@@ -272,16 +273,89 @@ async function runVaultTests() {
   assert.strictEqual(devAReceivedVaultDelete.itemId, imgItem.id);
   console.log(`✓ Deletion and sync confirmed: ${devAReceivedVaultDelete.itemId} purged from all devices`);
 
+  // 8. Test Chat Media / Voice Note Upload OCI At-Rest SCV2 Encryption & Voice WS Relay
+  console.log('[Test 8] Testing /api/media OCI SCV2 disk encryption & VOICE WebSocket relay...');
+  const secretVoiceMarker = 'SECRET_VOICE_BYTES_' + Date.now();
+  const chatMediaPayload = Buffer.from(secretVoiceMarker + '_' + 'A'.repeat(70000)); // >64KB to span 2 SCV2 chunks
+  const chatUploadRes = await postBinary(`${HTTP_BASE}/api/media/upload`, chatMediaPayload);
+  assert.strictEqual(chatUploadRes.status, 200);
+  assert.strictEqual(chatUploadRes.data.success, true);
+  const chatMediaId = chatUploadRes.data.mediaId;
+
+  // Verify on-disk file is SCV2 encrypted and does NOT contain plaintext marker
+  const diskFilePath = path.join(__dirname, 'data', 'media', `${chatMediaId}.enc`);
+  assert.ok(fs.existsSync(diskFilePath), 'Encrypted media file must exist on OCI VM disk');
+  const diskBytes = fs.readFileSync(diskFilePath);
+  assert.strictEqual(diskBytes.subarray(0, 4).toString('ascii'), 'SCV2', 'On-disk file must have SCV2 server encryption header');
+  assert.ok(!diskBytes.includes(secretVoiceMarker), 'Plaintext marker MUST NOT appear unencrypted on OCI VM disk');
+
+  // Verify streaming full and multi-chunk Range from /api/media/:mediaId
+  const fullChatMediaRes = await getBinary(`${HTTP_BASE}/api/media/${chatMediaId}`);
+  assert.strictEqual(fullChatMediaRes.status, 200);
+  assert.strictEqual(fullChatMediaRes.headers['cache-control'], 'no-store, no-cache, must-revalidate');
+  assert.ok(fullChatMediaRes.data.equals(chatMediaPayload), 'Decrypted full stream must match uploaded payload byte-for-byte');
+
+  const crossChunkRangeRes = await getBinary(`${HTTP_BASE}/api/media/${chatMediaId}`, {
+    'Range': 'bytes=65500-65600'
+  });
+  assert.strictEqual(crossChunkRangeRes.status, 206);
+  assert.ok(
+    crossChunkRangeRes.data.equals(chatMediaPayload.subarray(65500, 65601)),
+    'Cross-chunk byte range must decrypt cleanly across 64KB chunk boundary'
+  );
+
+  // Clean up test chat media file
+  const delChatRes = await deleteRequest(`${HTTP_BASE}/api/media/${chatMediaId}`);
+  assert.strictEqual(delChatRes.status, 200);
+
+  // Verify VOICE WebSocket SEND_MSG -> MSG_SYNC & MSG_RELAY preserves durationSec
+  const devC = await connectSocket(SERVER_URL);
+  const peerMobile = '+19991112222';
+  let devBVoiceSync = null;
+  let devCVoiceRelay = null;
+  devB.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'MSG_SYNC' && m.messageType === 'VOICE') devBVoiceSync = m;
+  });
+  devC.on('message', (raw) => {
+    const m = JSON.parse(raw.toString());
+    if (m.type === 'MSG_RELAY' && m.messageType === 'VOICE') devCVoiceRelay = m;
+  });
+  devC.send(JSON.stringify({ type: 'REGISTER', mobile: peerMobile, deviceId: 'dev_peer', deviceName: 'Peer' }));
+  await sleep(200);
+
+  devA.send(JSON.stringify({
+    type: 'SEND_MSG',
+    id: 'voice_msg_test_1',
+    sender: testMobile,
+    recipient: peerMobile,
+    text: '',
+    senderDeviceId: 'device_primary',
+    messageType: 'VOICE',
+    mediaId: chatMediaId,
+    mediaSize: chatMediaPayload.length,
+    durationSec: 17
+  }));
+  await sleep(300);
+
+  assert.ok(devBVoiceSync, 'Linked device B must receive MSG_SYNC for VOICE');
+  assert.strictEqual(devBVoiceSync.durationSec, 17);
+  assert.ok(devCVoiceRelay, 'Peer device C must receive MSG_RELAY for VOICE');
+  assert.strictEqual(devCVoiceRelay.durationSec, 17);
+  assert.strictEqual(devCVoiceRelay.mediaId, chatMediaId);
+  console.log('✓ OCI SCV2 multi-chunk encryption, zero-cache stream, and VOICE WS relay verified');
+
   // Close sockets
   devA.close();
   devB.close();
+  devC.close();
 
   if (serverProcess) {
     serverProcess.kill();
   }
 
   console.log('\n================================================================');
-  console.log(' ALL 7 VAULT & MULTI-DEVICE VERIFICATION TESTS PASSED!');
+  console.log(' ALL 8 VAULT, OCI ENCRYPTION & VOICE RELAY TESTS PASSED!');
   console.log('================================================================\n');
 }
 

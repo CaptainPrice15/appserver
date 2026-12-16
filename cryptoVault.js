@@ -1,9 +1,16 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { Readable } = require('stream');
 
 const ALGORITHM = 'aes-256-gcm';
 const IV_LENGTH_BYTES = 12;
+const AUTH_TAG_BYTES = 16;
+const MEDIA_MAGIC = Buffer.from('SCV2', 'ascii');
+const MEDIA_HEADER_BYTES = 12; // 4-byte magic ("SCV2") + 8-byte UInt64BE plaintext length
+const MEDIA_CHUNK_SIZE = 64 * 1024; // 64 KB chunks for O(1) memory streaming on 1GB OCI VM
+const MEDIA_CHUNK_OVERHEAD = IV_LENGTH_BYTES + AUTH_TAG_BYTES;
+const MEDIA_DISK_STRIDE = MEDIA_CHUNK_SIZE + MEDIA_CHUNK_OVERHEAD;
 const KEY_DIR = path.join(__dirname, 'data');
 const KEY_FILE = path.join(KEY_DIR, '.server_vault.key');
 
@@ -123,9 +130,150 @@ function decryptEnvelope(envelope) {
   }
 }
 
+/**
+ * Encrypts a binary media buffer into chunked AES-256-GCM ("SCV2") format
+ * so the OCI VM stores every uploaded media blob encrypted at rest while
+ * supporting O(1)-memory HTTP Byte-Range streaming.
+ * @param {Buffer} plainBuffer
+ * @returns {Buffer}
+ */
+function encryptMediaBuffer(plainBuffer) {
+  const key = getServerKey();
+  const totalLen = plainBuffer.length;
+  const header = Buffer.alloc(MEDIA_HEADER_BYTES);
+  MEDIA_MAGIC.copy(header, 0);
+  header.writeBigUInt64BE(BigInt(totalLen), 4);
+
+  if (totalLen === 0) {
+    return header;
+  }
+
+  const chunkCount = Math.ceil(totalLen / MEDIA_CHUNK_SIZE);
+  const parts = [header];
+  const aad = Buffer.alloc(4);
+
+  for (let idx = 0; idx < chunkCount; idx++) {
+    const start = idx * MEDIA_CHUNK_SIZE;
+    const end = Math.min(start + MEDIA_CHUNK_SIZE, totalLen);
+    const slice = plainBuffer.subarray(start, end);
+
+    const iv = crypto.randomBytes(IV_LENGTH_BYTES);
+    aad.writeUInt32BE(idx, 0);
+
+    const cipher = crypto.createCipheriv(ALGORITHM, key, iv);
+    cipher.setAAD(aad);
+    const enc = Buffer.concat([cipher.update(slice), cipher.final()]);
+    const tag = cipher.getAuthTag();
+
+    parts.push(iv, tag, enc);
+  }
+
+  return Buffer.concat(parts);
+}
+
+/**
+ * Inspects an on-disk media file to determine whether it uses SCV2 server-side
+ * chunked encryption and returns its logical (decrypted) byte length.
+ * Legacy un-wrapped files are seamlessly supported for backward compatibility.
+ * @param {string} filePath
+ * @returns {{ isServerEncrypted: boolean, logicalSize: number }}
+ */
+function inspectMediaFile(filePath) {
+  const stat = fs.statSync(filePath);
+  if (stat.size >= MEDIA_HEADER_BYTES) {
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const header = Buffer.alloc(MEDIA_HEADER_BYTES);
+      const bytesRead = fs.readSync(fd, header, 0, MEDIA_HEADER_BYTES, 0);
+      if (bytesRead === MEDIA_HEADER_BYTES && header.subarray(0, 4).equals(MEDIA_MAGIC)) {
+        const logicalSize = Number(header.readBigUInt64BE(4));
+        return { isServerEncrypted: true, logicalSize };
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return { isServerEncrypted: false, logicalSize: stat.size };
+}
+
+/**
+ * Streams a logical byte range [start, end] from an SCV2 encrypted media file
+ * (or legacy raw file) in O(64 KB) memory.
+ * @param {string} filePath
+ * @param {number} start
+ * @param {number} end
+ * @returns {Readable}
+ */
+function createDecryptedMediaStream(filePath, start = 0, end = -1) {
+  const { isServerEncrypted, logicalSize } = inspectMediaFile(filePath);
+  if (logicalSize === 0) {
+    return Readable.from([]);
+  }
+
+  const effectiveEnd = end < 0 ? logicalSize - 1 : Math.min(end, logicalSize - 1);
+  if (start > effectiveEnd || start < 0) {
+    return Readable.from([]);
+  }
+
+  if (!isServerEncrypted) {
+    return fs.createReadStream(filePath, { start, end: effectiveEnd });
+  }
+
+  const key = getServerKey();
+  const startChunk = Math.floor(start / MEDIA_CHUNK_SIZE);
+  const endChunk = Math.floor(effectiveEnd / MEDIA_CHUNK_SIZE);
+
+  async function* generateDecryptedChunks() {
+    const handle = await fs.promises.open(filePath, 'r');
+    const aad = Buffer.alloc(4);
+    try {
+      for (let idx = startChunk; idx <= endChunk; idx++) {
+        const chunkPlainStart = idx * MEDIA_CHUNK_SIZE;
+        const chunkPlainLen = Math.min(MEDIA_CHUNK_SIZE, logicalSize - chunkPlainStart);
+        const diskOffset = MEDIA_HEADER_BYTES + idx * MEDIA_DISK_STRIDE;
+        const diskLen = MEDIA_CHUNK_OVERHEAD + chunkPlainLen;
+
+        const diskBuf = Buffer.allocUnsafe(diskLen);
+        let totalRead = 0;
+        while (totalRead < diskLen) {
+          const { bytesRead } = await handle.read(diskBuf, totalRead, diskLen - totalRead, diskOffset + totalRead);
+          if (bytesRead === 0) break;
+          totalRead += bytesRead;
+        }
+        if (totalRead < MEDIA_CHUNK_OVERHEAD) {
+          throw new Error(`Corrupt SCV2 chunk ${idx} in ${path.basename(filePath)}`);
+        }
+
+        const iv = diskBuf.subarray(0, IV_LENGTH_BYTES);
+        const tag = diskBuf.subarray(IV_LENGTH_BYTES, MEDIA_CHUNK_OVERHEAD);
+        const ciphertext = diskBuf.subarray(MEDIA_CHUNK_OVERHEAD, totalRead);
+
+        aad.writeUInt32BE(idx, 0);
+        const decipher = crypto.createDecipheriv(ALGORITHM, key, iv);
+        decipher.setAAD(aad);
+        decipher.setAuthTag(tag);
+
+        const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        const sliceStart = Math.max(0, start - chunkPlainStart);
+        const sliceEnd = Math.min(decrypted.length, effectiveEnd - chunkPlainStart + 1);
+        if (sliceEnd > sliceStart) {
+          yield decrypted.subarray(sliceStart, sliceEnd);
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+
+  return Readable.from(generateDecryptedChunks());
+}
+
 module.exports = {
   encryptEnvelope,
   decryptEnvelope,
+  encryptMediaBuffer,
+  inspectMediaFile,
+  createDecryptedMediaStream,
   getKeyFingerprint,
   getServerKey
 };

@@ -593,6 +593,88 @@ app.delete('/api/devices/:deviceId', (req, res) => {
   res.json({ success: true, remaining: getRegisteredDevicesList(norm) });
 });
 
+function streamEncryptedMediaFile(req, res, filePath, logPrefix = 'Media') {
+  const { logicalSize } = cryptoVault.inspectMediaFile(filePath);
+  const range = req.headers.range;
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); // Zero persistence guarantee
+
+  if (logicalSize === 0) {
+    res.writeHead(200, {
+      'Content-Length': 0,
+      'Content-Type': 'application/octet-stream',
+    });
+    return res.end();
+  }
+
+  if (range) {
+    if (!range.startsWith('bytes=') || range.includes(',')) {
+      res.setHeader('Content-Range', `bytes */${logicalSize}`);
+      return res.status(416).end();
+    }
+
+    const parts = range.slice(6).split('-');
+    if (parts.length !== 2) {
+      res.setHeader('Content-Range', `bytes */${logicalSize}`);
+      return res.status(416).end();
+    }
+
+    let start;
+    let end;
+    if (parts[0] === '') {
+      const suffixLen = Number(parts[1]);
+      if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+        res.setHeader('Content-Range', `bytes */${logicalSize}`);
+        return res.status(416).end();
+      }
+      start = Math.max(0, logicalSize - suffixLen);
+      end = logicalSize - 1;
+    } else {
+      start = Number(parts[0]);
+      end = parts[1] === '' ? logicalSize - 1 : Number(parts[1]);
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || start >= logicalSize) {
+        res.setHeader('Content-Range', `bytes */${logicalSize}`);
+        return res.status(416).end();
+      }
+      end = Math.min(end, logicalSize - 1);
+    }
+
+    const chunksize = (end - start) + 1;
+    const stream = cryptoVault.createDecryptedMediaStream(filePath, start, end);
+    stream.on('error', (err) => {
+      console.error(`[${logPrefix}] Range stream error:`, err.message);
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${logicalSize}`,
+      'Content-Length': chunksize,
+      'Content-Type': 'application/octet-stream',
+    });
+    stream.pipe(res);
+  } else {
+    const stream = cryptoVault.createDecryptedMediaStream(filePath, 0, logicalSize - 1);
+    stream.on('error', (err) => {
+      console.error(`[${logPrefix}] Stream error:`, err.message);
+      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
+      else res.destroy();
+    });
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    res.writeHead(200, {
+      'Content-Length': logicalSize,
+      'Content-Type': 'application/octet-stream',
+    });
+    stream.pipe(res);
+  }
+}
+
 // Encrypted Media Upload & Streaming REST Endpoints
 app.post('/api/media/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
   if (!req.body || req.body.length === 0) {
@@ -602,12 +684,20 @@ app.post('/api/media/upload', express.raw({ type: '*/*', limit: '50mb' }), (req,
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const filePath = path.join(MEDIA_DIR, `${mediaId}.enc`);
 
-  fs.writeFile(filePath, req.body, (err) => {
+  let encryptedForDisk;
+  try {
+    encryptedForDisk = cryptoVault.encryptMediaBuffer(req.body);
+  } catch (err) {
+    console.error('[Media] Failed to encrypt media for OCI storage:', err.message);
+    return res.status(500).json({ error: 'Failed to encrypt media' });
+  }
+
+  fs.writeFile(filePath, encryptedForDisk, (err) => {
     if (err) {
       console.error('[Media] Failed to write encrypted media file:', err.message);
       return res.status(500).json({ error: 'Failed to write media to storage' });
     }
-    console.log(`[Media] Uploaded encrypted blob ${mediaId} (${req.body.length} bytes)`);
+    console.log(`[Media] Uploaded & OCI-encrypted blob ${mediaId} (${req.body.length} -> ${encryptedForDisk.length} bytes)`);
     res.json({
       success: true,
       mediaId,
@@ -628,18 +718,7 @@ app.get('/api/media/:mediaId', (req, res) => {
     return res.status(404).json({ error: 'Media not found' });
   }
 
-  res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Cache-Control', 'public, max-age=86400');
-  const stream = fs.createReadStream(filePath);
-  stream.on('error', (err) => {
-    console.error('[Media] Stream read error:', err.message);
-    if (!res.headersSent) res.status(500).json({ error: 'Failed to read media' });
-    else res.destroy();
-  });
-  res.on('close', () => {
-    if (!stream.destroyed) stream.destroy();
-  });
-  stream.pipe(res);
+  return streamEncryptedMediaFile(req, res, filePath, 'Media');
 });
 
 app.delete('/api/media/:mediaId', (req, res) => {
@@ -679,7 +758,15 @@ app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' })
   const itemId = `vlt_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const filePath = path.join(VAULT_MEDIA_DIR, `${itemId}.enc`);
 
-  fs.writeFile(filePath, req.body, (err) => {
+  let encryptedForDisk;
+  try {
+    encryptedForDisk = cryptoVault.encryptMediaBuffer(req.body);
+  } catch (err) {
+    console.error('[Vault] Failed to encrypt vault media for OCI storage:', err.message);
+    return res.status(500).json({ error: 'Failed to encrypt vault media' });
+  }
+
+  fs.writeFile(filePath, encryptedForDisk, (err) => {
     if (err) {
       console.error('[Vault] Failed to save encrypted vault item:', err.message);
       return res.status(500).json({ error: 'Failed to write media to vault storage' });
@@ -750,87 +837,7 @@ app.get('/api/vault/media/:mediaId', (req, res) => {
     }
   }
 
-  const stat = fs.statSync(filePath);
-  const fileSize = stat.size;
-  const range = req.headers.range;
-
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Content-Type', 'application/octet-stream');
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate'); // Zero persistence guarantee
-
-  if (fileSize === 0) {
-    res.writeHead(200, {
-      'Content-Length': 0,
-      'Content-Type': 'application/octet-stream',
-    });
-    return res.end();
-  }
-
-  if (range) {
-    if (!range.startsWith('bytes=') || range.includes(',')) {
-      res.setHeader('Content-Range', `bytes */${fileSize}`);
-      return res.status(416).end();
-    }
-
-    const parts = range.slice(6).split('-');
-    if (parts.length !== 2) {
-      res.setHeader('Content-Range', `bytes */${fileSize}`);
-      return res.status(416).end();
-    }
-
-    let start;
-    let end;
-    if (parts[0] === '') {
-      // Suffix byte range: bytes=-500
-      const suffixLen = Number(parts[1]);
-      if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
-        res.setHeader('Content-Range', `bytes */${fileSize}`);
-        return res.status(416).end();
-      }
-      start = Math.max(0, fileSize - suffixLen);
-      end = fileSize - 1;
-    } else {
-      start = Number(parts[0]);
-      end = parts[1] === '' ? fileSize - 1 : Number(parts[1]);
-      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || start >= fileSize) {
-        res.setHeader('Content-Range', `bytes */${fileSize}`);
-        return res.status(416).end();
-      }
-      end = Math.min(end, fileSize - 1);
-    }
-
-    const chunksize = (end - start) + 1;
-    const file = fs.createReadStream(filePath, { start, end });
-    file.on('error', (err) => {
-      console.error('[Vault] Range stream error:', err.message);
-      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
-      else res.destroy();
-    });
-    res.on('close', () => {
-      if (!file.destroyed) file.destroy();
-    });
-    res.writeHead(206, {
-      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-      'Content-Length': chunksize,
-      'Content-Type': 'application/octet-stream',
-    });
-    file.pipe(res);
-  } else {
-    const file = fs.createReadStream(filePath);
-    file.on('error', (err) => {
-      console.error('[Vault] Stream error:', err.message);
-      if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
-      else res.destroy();
-    });
-    res.on('close', () => {
-      if (!file.destroyed) file.destroy();
-    });
-    res.writeHead(200, {
-      'Content-Length': fileSize,
-      'Content-Type': 'application/octet-stream',
-    });
-    file.pipe(res);
-  }
+  return streamEncryptedMediaFile(req, res, filePath, 'Vault');
 });
 
 app.delete('/api/vault/media/:mediaId', (req, res) => {
@@ -1019,6 +1026,7 @@ wss.on('connection', (ws, req) => {
           const mediaId = msg.mediaId || null;
           const isHd = !!msg.isHd;
           const mediaSize = msg.mediaSize || 0;
+          const durationSec = msg.durationSec || 0;
 
           console.log(`[WS] Message ${messageId} (${messageType}${isHd ? ' [HD]' : ''}): ${sender} (${senderDeviceId}) -> ${recipient}`);
 
@@ -1031,7 +1039,8 @@ wss.on('connection', (ws, req) => {
             messageType,
             mediaId,
             isHd,
-            mediaSize
+            mediaSize,
+            durationSec
           });
 
           // 2. Self-Sync: Deliver MSG_SYNC to all OTHER active devices owned by the sender
@@ -1050,7 +1059,8 @@ wss.on('connection', (ws, req) => {
                 messageType,
                 mediaId,
                 isHd,
-                mediaSize
+                mediaSize,
+                durationSec
               }));
               console.log(`[WS] Self-synced outgoing message ${messageId} to sender's other device: ${sSession.deviceId}`);
             }
@@ -1071,7 +1081,8 @@ wss.on('connection', (ws, req) => {
               messageType,
               mediaId,
               isHd,
-              mediaSize
+              mediaSize,
+              durationSec
             }, offlineSenderDevices);
           }
 
@@ -1085,7 +1096,8 @@ wss.on('connection', (ws, req) => {
             messageType,
             mediaId,
             isHd,
-            mediaSize
+            mediaSize,
+            durationSec
           };
 
           // 3. Multi-Device Fan-Out to Recipient
