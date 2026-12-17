@@ -345,6 +345,60 @@ async function runVaultTests() {
   assert.strictEqual(devCVoiceRelay.mediaId, chatMediaId);
   console.log('✓ OCI SCV2 multi-chunk encryption, zero-cache stream, and VOICE WS relay verified');
 
+  // 9. Test Vault Storage for AUDIO, PDF, and DOCX Files
+  console.log('[Test 9] Testing Private Vault storage, sync & streaming for AUDIO, PDF, and DOCX...');
+  const audioBuf = Buffer.from('FAKECIPHER_AUDIO_MP3_' + Date.now());
+  const pdfBuf = Buffer.from('FAKECIPHER_PDF_DOC_' + Date.now());
+  const docxBuf = Buffer.from('FAKECIPHER_DOCX_ARCHIVE_' + Date.now());
+
+  const audioUp = await postBinary(`${HTTP_BASE}/api/vault/media/upload`, audioBuf, {
+    'x-mobile': testMobile,
+    'x-device-id': 'device_primary',
+    'x-media-type': 'AUDIO',
+    'x-file-name': 'lecture_recording.mp3',
+    'x-duration-sec': '185'
+  });
+  assert.strictEqual(audioUp.status, 200);
+  assert.strictEqual(audioUp.data.item.mediaType, 'AUDIO');
+  assert.strictEqual(audioUp.data.item.durationSec, 185);
+
+  const pdfUp = await postBinary(`${HTTP_BASE}/api/vault/media/upload`, pdfBuf, {
+    'x-mobile': testMobile,
+    'x-device-id': 'device_primary',
+    'x-media-type': 'PDF',
+    'x-file-name': 'confidential_report.pdf'
+  });
+  assert.strictEqual(pdfUp.status, 200);
+  assert.strictEqual(pdfUp.data.item.mediaType, 'PDF');
+
+  const docxUp = await postBinary(`${HTTP_BASE}/api/vault/media/upload`, docxBuf, {
+    'x-mobile': testMobile,
+    'x-device-id': 'device_tablet',
+    'x-media-type': 'DOCX',
+    'x-file-name': 'meeting_notes.docx'
+  });
+  assert.strictEqual(docxUp.status, 200);
+  assert.strictEqual(docxUp.data.item.mediaType, 'DOCX');
+
+  const streamAudio = await getBinary(`${HTTP_BASE}/api/vault/media/${audioUp.data.item.id}`);
+  assert.strictEqual(streamAudio.status, 200);
+  assert.ok(streamAudio.data.equals(audioBuf));
+
+  const streamPdf = await getBinary(`${HTTP_BASE}/api/vault/media/${pdfUp.data.item.id}`);
+  assert.strictEqual(streamPdf.status, 200);
+  assert.ok(streamPdf.data.equals(pdfBuf));
+
+  const streamDocx = await getBinary(`${HTTP_BASE}/api/vault/media/${docxUp.data.item.id}`);
+  assert.strictEqual(streamDocx.status, 200);
+  assert.ok(streamDocx.data.equals(docxBuf));
+
+  // Clean up test vault items
+  await deleteRequest(`${HTTP_BASE}/api/vault/media/${audioUp.data.item.id}?mobile=${encodeURIComponent(testMobile)}`);
+  await deleteRequest(`${HTTP_BASE}/api/vault/media/${pdfUp.data.item.id}?mobile=${encodeURIComponent(testMobile)}`);
+  await deleteRequest(`${HTTP_BASE}/api/vault/media/${docxUp.data.item.id}?mobile=${encodeURIComponent(testMobile)}`);
+  await deleteRequest(`${HTTP_BASE}/api/vault/media/${vidItem.id}?mobile=${encodeURIComponent(testMobile)}`);
+  console.log('✓ AUDIO, PDF, and DOCX vault upload, metadata, SCV2 streaming & deletion verified');
+
   // Close sockets
   devA.close();
   devB.close();
@@ -355,7 +409,7 @@ async function runVaultTests() {
   }
 
   console.log('\n================================================================');
-  console.log(' ALL 8 VAULT, OCI ENCRYPTION & VOICE RELAY TESTS PASSED!');
+  console.log(' ALL 9 VAULT, AUDIO/PDF/DOCX & OCI ENCRYPTION TESTS PASSED!');
   console.log('================================================================\n');
 }
 

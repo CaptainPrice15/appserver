@@ -80,6 +80,22 @@ const activeClients = new Map();
 const registeredDevices = new Map();
 const registeredUsers = new Map();
 
+function normalizeVaultMediaType(rawType, fileName = '') {
+  const t = String(rawType || '').trim().toUpperCase();
+  if (t === 'VIDEO' || t === 'AUDIO' || t === 'PDF' || t === 'DOCX' || t === 'IMAGE') {
+    return t;
+  }
+  if (t === 'DOC' || t === 'DOCUMENT' || t === 'WORD') {
+    return 'DOCX';
+  }
+  const lower = String(fileName || '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'PDF';
+  if (lower.endsWith('.docx') || lower.endsWith('.doc')) return 'DOCX';
+  if (/\.(mp3|m4a|wav|ogg|aac|flac|opus)$/.test(lower)) return 'AUDIO';
+  if (/\.(mp4|mkv|webm|mov|avi|3gp)$/.test(lower)) return 'VIDEO';
+  return 'IMAGE';
+}
+
 function loadPersistentRegistries() {
   // 1. One-time migration from legacy vault_metadata.json into SQLite vault_items
   const migratedVault = db.prepare("SELECT value FROM meta WHERE key = 'migrated_vault_metadata'").get();
@@ -102,7 +118,7 @@ function loadPersistentRegistries() {
                 it.id,
                 normalizePhone(it.ownerMobile || normMobile),
                 it.uploaderDeviceId || '',
-                it.mediaType === 'VIDEO' ? 'VIDEO' : 'IMAGE',
+                normalizeVaultMediaType(it.mediaType, it.fileName),
                 it.fileName || '',
                 it.fileSize || 0,
                 it.durationSec || 0,
@@ -776,7 +792,7 @@ app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' })
       id: itemId,
       ownerMobile: cleanMobile,
       uploaderDeviceId: deviceId,
-      mediaType: (mediaType === 'VIDEO') ? 'VIDEO' : 'IMAGE',
+      mediaType: normalizeVaultMediaType(mediaType, fileName),
       fileName,
       fileSize: req.body.length,
       durationSec: isNaN(durationSec) ? 0 : durationSec,
