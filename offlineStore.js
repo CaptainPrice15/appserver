@@ -121,11 +121,14 @@ class OfflineStore {
       const msgId = relayPayload.id || `msg_${Date.now()}`;
       const isSync = relayPayload.type === 'MSG_SYNC' ? 1 : 0;
 
-      // Avoid duplicate enqueue if already in vault for this recipient
+      // Avoid duplicate enqueue if already in vault for this recipient & sync class
       const existingRows = this.db
-        .prepare('SELECT recipient, raw_recipient FROM messages WHERE id = ?')
+        .prepare('SELECT recipient, raw_recipient, is_sync FROM messages WHERE id = ?')
         .all(msgId);
-      if (existingRows.some(r => phonesMatch(r.recipient, cleanMobile) || (r.raw_recipient && phonesMatch(r.raw_recipient, cleanMobile)))) {
+      if (existingRows.some(r =>
+        r.is_sync === isSync &&
+        (phonesMatch(r.recipient, cleanMobile) || (r.raw_recipient && phonesMatch(r.raw_recipient, cleanMobile)))
+      )) {
         return true;
       }
 
@@ -164,10 +167,19 @@ class OfflineStore {
    * Messages remain safely held in SQLite until delivery is confirmed.
    */
   getPendingMessages(recipientMobile, deviceId = null) {
+    const cleanMobile = normalizePhone(recipientMobile);
     const toDeliver = [];
-    const rows = this.db
-      .prepare('SELECT * FROM messages WHERE delivered = 0 ORDER BY timestamp ASC')
-      .all();
+    // Use indexed recipient lookup for canonical matches, with raw match fallback for legacy rows
+    let rows = this.db
+      .prepare('SELECT * FROM messages WHERE delivered = 0 AND (recipient = ? OR raw_recipient = ?) ORDER BY timestamp ASC')
+      .all(cleanMobile, String(recipientMobile || ''));
+
+    // Fallback scan only if no exact normalized match and input is non-standard
+    if (rows.length === 0 && cleanMobile !== String(recipientMobile || '').trim()) {
+      rows = this.db
+        .prepare('SELECT * FROM messages WHERE delivered = 0 ORDER BY timestamp ASC')
+        .all();
+    }
 
     for (const row of rows) {
       const isMatch = phonesMatch(row.recipient, recipientMobile) ||
@@ -247,18 +259,15 @@ class OfflineStore {
         }
 
         if (pendingDeviceIds && deviceId) {
+          if (!pendingDeviceIds.includes(deviceId)) {
+            // Do not let an unrelated device acknowledge or clear another device's pending delivery
+            continue;
+          }
           if (!deliveredDevices.includes(deviceId)) {
             deliveredDevices.push(deviceId);
           }
-          if (pendingDeviceIds.includes(deviceId)) {
-            pendingDeviceIds = pendingDeviceIds.filter(id => id !== deviceId);
-            if (pendingDeviceIds.length === 0) {
-              delivered = 1;
-              deliveredAt = deliveredAt || Date.now();
-              deliveredDeviceId = deviceId;
-              pendingDeviceIds = null;
-            }
-          } else if (pendingDeviceIds.length <= 1) {
+          pendingDeviceIds = pendingDeviceIds.filter(id => id !== deviceId);
+          if (pendingDeviceIds.length === 0) {
             delivered = 1;
             deliveredAt = deliveredAt || Date.now();
             deliveredDeviceId = deviceId;
@@ -368,8 +377,14 @@ class OfflineStore {
   }
 
   _dequeueQueueTable(tableName, targetMobile, deviceId) {
+    const cleanMobile = normalizePhone(targetMobile);
     const toDeliver = [];
-    const rows = this.db.prepare(`SELECT * FROM ${tableName} ORDER BY seq ASC`).all();
+    let rows = this.db
+      .prepare(`SELECT * FROM ${tableName} WHERE target = ? OR raw_target = ? ORDER BY seq ASC`)
+      .all(cleanMobile, String(targetMobile || ''));
+    if (rows.length === 0 && cleanMobile !== String(targetMobile || '').trim()) {
+      rows = this.db.prepare(`SELECT * FROM ${tableName} ORDER BY seq ASC`).all();
+    }
     const deleteStmt = this.db.prepare(`DELETE FROM ${tableName} WHERE seq = ?`);
     const updateStmt = this.db.prepare(`UPDATE ${tableName} SET pending_device_ids = ? WHERE seq = ?`);
 

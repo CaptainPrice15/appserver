@@ -18,12 +18,17 @@ app.set('trust proxy', 1); // Trust Nginx reverse proxy on OCI
 // Lightweight per-IP sliding-window rate limiter for REST API routes
 const apiRateWindowMs = 60 * 1000;
 const apiRateMax = 300;
+const apiRateMaxEntries = 10000;
 const apiRateMap = new Map();
 app.use('/api', (req, res, next) => {
   const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const now = Date.now();
   let bucket = apiRateMap.get(ip);
   if (!bucket || now - bucket.start > apiRateWindowMs) {
+    if (!bucket && apiRateMap.size >= apiRateMaxEntries) {
+      const oldestKey = apiRateMap.keys().next().value;
+      if (oldestKey !== undefined) apiRateMap.delete(oldestKey);
+    }
     bucket = { start: now, count: 0 };
     apiRateMap.set(ip, bucket);
   }
@@ -460,7 +465,7 @@ app.get('/', (req, res) => {
 
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-val" id="stat-active">${activeClients.size}</div>
+        <div class="stat-val" id="stat-active">${Array.from(activeClients.values()).reduce((sum, m) => sum + m.size, 0)}</div>
         <div class="stat-lbl">Active Phones Online</div>
       </div>
       <div class="stat-card">
@@ -592,6 +597,9 @@ app.delete('/api/devices/:deviceId', (req, res) => {
     const session = activeMap.get(devId);
     session.ws.close(4001, 'Device unlinked by owner');
     activeMap.delete(devId);
+    if (activeMap.size === 0) {
+      activeClients.delete(norm);
+    }
   }
 
   // Remove from registered devices (persisted in SQLite)
@@ -610,7 +618,14 @@ app.delete('/api/devices/:deviceId', (req, res) => {
 });
 
 function streamEncryptedMediaFile(req, res, filePath, logPrefix = 'Media') {
-  const { logicalSize } = cryptoVault.inspectMediaFile(filePath);
+  let meta;
+  try {
+    meta = cryptoVault.inspectMediaFile(filePath);
+  } catch (err) {
+    console.error(`[${logPrefix}] Inspect error:`, err.message);
+    return res.status(500).json({ error: 'Failed to read media metadata' });
+  }
+  const { logicalSize } = meta;
   const range = req.headers.range;
 
   res.setHeader('Accept-Ranges', 'bytes');
@@ -658,14 +673,14 @@ function streamEncryptedMediaFile(req, res, filePath, logPrefix = 'Media') {
     }
 
     const chunksize = (end - start) + 1;
-    const stream = cryptoVault.createDecryptedMediaStream(filePath, start, end);
+    const stream = cryptoVault.createDecryptedMediaStream(filePath, start, end, meta);
     stream.on('error', (err) => {
       console.error(`[${logPrefix}] Range stream error:`, err.message);
       if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
       else res.destroy();
     });
     res.on('close', () => {
-      if (!stream.destroyed) stream.destroy();
+      if (!res.writableEnded && !stream.destroyed) stream.destroy();
     });
     res.writeHead(206, {
       'Content-Range': `bytes ${start}-${end}/${logicalSize}`,
@@ -674,14 +689,14 @@ function streamEncryptedMediaFile(req, res, filePath, logPrefix = 'Media') {
     });
     stream.pipe(res);
   } else {
-    const stream = cryptoVault.createDecryptedMediaStream(filePath, 0, logicalSize - 1);
+    const stream = cryptoVault.createDecryptedMediaStream(filePath, 0, logicalSize - 1, meta);
     stream.on('error', (err) => {
       console.error(`[${logPrefix}] Stream error:`, err.message);
       if (!res.headersSent) res.status(500).json({ error: 'Failed to stream media' });
       else res.destroy();
     });
     res.on('close', () => {
-      if (!stream.destroyed) stream.destroy();
+      if (!res.writableEnded && !stream.destroyed) stream.destroy();
     });
     res.writeHead(200, {
       'Content-Length': logicalSize,
@@ -691,8 +706,16 @@ function streamEncryptedMediaFile(req, res, filePath, logPrefix = 'Media') {
   }
 }
 
+function sanitizeFileName(rawName, fallback) {
+  let decoded = String(rawName || fallback);
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch (_) {}
+  return decoded.replace(/[\x00-\x1F\x7F\\/]+/g, '_').trim().slice(0, 255) || fallback;
+}
+
 // Encrypted Media Upload & Streaming REST Endpoints
-app.post('/api/media/upload', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
+app.post('/api/media/upload', express.raw({ type: '*/*', limit: '50mb' }), async (req, res) => {
   if (!req.body || req.body.length === 0) {
     return res.status(400).json({ error: 'No media payload provided' });
   }
@@ -700,26 +723,18 @@ app.post('/api/media/upload', express.raw({ type: '*/*', limit: '50mb' }), (req,
   const mediaId = `med_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const filePath = path.join(MEDIA_DIR, `${mediaId}.enc`);
 
-  let encryptedForDisk;
   try {
-    encryptedForDisk = cryptoVault.encryptMediaBuffer(req.body);
-  } catch (err) {
-    console.error('[Media] Failed to encrypt media for OCI storage:', err.message);
-    return res.status(500).json({ error: 'Failed to encrypt media' });
-  }
-
-  fs.writeFile(filePath, encryptedForDisk, (err) => {
-    if (err) {
-      console.error('[Media] Failed to write encrypted media file:', err.message);
-      return res.status(500).json({ error: 'Failed to write media to storage' });
-    }
-    console.log(`[Media] Uploaded & OCI-encrypted blob ${mediaId} (${req.body.length} -> ${encryptedForDisk.length} bytes)`);
+    const writtenBytes = await cryptoVault.encryptMediaToFile(filePath, req.body);
+    console.log(`[Media] Uploaded & OCI-encrypted blob ${mediaId} (${req.body.length} -> ${writtenBytes} bytes)`);
     res.json({
       success: true,
       mediaId,
       size: req.body.length
     });
-  });
+  } catch (err) {
+    console.error('[Media] Failed to encrypt/write media for OCI storage:', err.message);
+    res.status(500).json({ error: 'Failed to encrypt media' });
+  }
 });
 
 app.get('/api/media/:mediaId', (req, res) => {
@@ -740,10 +755,18 @@ app.get('/api/media/:mediaId', (req, res) => {
 app.delete('/api/media/:mediaId', (req, res) => {
   const rawId = req.params.mediaId || '';
   const sanitizedId = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!sanitizedId) {
+    return res.status(400).json({ error: 'Invalid media ID' });
+  }
   const filePath = path.join(MEDIA_DIR, `${sanitizedId}.enc`);
   if (fs.existsSync(filePath)) {
-    fs.unlinkSync(filePath);
-    return res.json({ success: true, mediaId: sanitizedId });
+    try {
+      fs.unlinkSync(filePath);
+      return res.json({ success: true, mediaId: sanitizedId });
+    } catch (e) {
+      console.error('[Media] Failed to delete media file:', e.message);
+      return res.status(500).json({ error: 'Failed to delete media' });
+    }
   }
   res.status(404).json({ error: 'Media not found' });
 });
@@ -751,7 +774,7 @@ app.delete('/api/media/:mediaId', (req, res) => {
 // ==============================================================================
 // Personal Encrypted Private Vault REST Endpoints (Zero-Disk Cloud Storage)
 // ==============================================================================
-app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' }), (req, res) => {
+app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' }), async (req, res) => {
   const mobile = req.headers['x-mobile'] || req.query.mobile;
   const cleanMobile = normalizePhone(mobile);
   if (!cleanMobile) {
@@ -762,31 +785,18 @@ app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' })
     return res.status(400).json({ error: 'No media payload provided' });
   }
 
-  const deviceId = req.headers['x-device-id'] || req.query.deviceId || 'unknown';
+  const deviceId = String(req.headers['x-device-id'] || req.query.deviceId || 'unknown').slice(0, 128);
   const mediaType = (req.headers['x-media-type'] || req.query.mediaType || 'IMAGE').toString().toUpperCase();
   const rawFileName = req.headers['x-file-name'] || req.query.fileName || `vault_${Date.now()}`;
-  let fileName = rawFileName;
-  try {
-    fileName = decodeURIComponent(rawFileName);
-  } catch (_) {}
-  const durationSec = parseInt(req.headers['x-duration-sec'] || req.query.durationSec || '0', 10);
+  const fileName = sanitizeFileName(rawFileName, `vault_${Date.now()}`);
+  const parsedDuration = parseInt(req.headers['x-duration-sec'] || req.query.durationSec || '0', 10);
+  const durationSec = Number.isNaN(parsedDuration) ? 0 : Math.max(0, parsedDuration);
 
   const itemId = `vlt_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
   const filePath = path.join(VAULT_MEDIA_DIR, `${itemId}.enc`);
 
-  let encryptedForDisk;
   try {
-    encryptedForDisk = cryptoVault.encryptMediaBuffer(req.body);
-  } catch (err) {
-    console.error('[Vault] Failed to encrypt vault media for OCI storage:', err.message);
-    return res.status(500).json({ error: 'Failed to encrypt vault media' });
-  }
-
-  fs.writeFile(filePath, encryptedForDisk, (err) => {
-    if (err) {
-      console.error('[Vault] Failed to save encrypted vault item:', err.message);
-      return res.status(500).json({ error: 'Failed to write media to vault storage' });
-    }
+    await cryptoVault.encryptMediaToFile(filePath, req.body);
 
     const item = {
       id: itemId,
@@ -795,27 +805,33 @@ app.post('/api/vault/media/upload', express.raw({ type: '*/*', limit: '100mb' })
       mediaType: normalizeVaultMediaType(mediaType, fileName),
       fileName,
       fileSize: req.body.length,
-      durationSec: isNaN(durationSec) ? 0 : durationSec,
+      durationSec,
       createdAt: Date.now()
     };
 
-    insertVaultItemRecord(item);
+    try {
+      insertVaultItemRecord(item);
+    } catch (dbErr) {
+      await fs.promises.unlink(filePath).catch(() => {});
+      throw dbErr;
+    }
 
     console.log(`[Vault] New item stored: ${itemId} (${item.mediaType}, ${item.fileSize} bytes) by ${cleanMobile} [Device: ${deviceId}]`);
 
     // Broadcast real-time sync event to all active linked devices of this user
     const activeSessions = getActiveDeviceSessions(cleanMobile);
     for (const session of activeSessions) {
-      if (session.ws && session.ws.readyState === WebSocket.OPEN) {
-        session.ws.send(JSON.stringify({
-          type: 'VAULT_ITEM_ADDED',
-          item
-        }));
-      }
+      safeWsSend(session.ws, {
+        type: 'VAULT_ITEM_ADDED',
+        item
+      });
     }
 
     res.json({ success: true, item });
-  });
+  } catch (err) {
+    console.error('[Vault] Failed to encrypt/store vault media:', err.message);
+    res.status(500).json({ error: 'Failed to store media in vault storage' });
+  }
 });
 
 app.get('/api/vault/media/list', (req, res) => {
@@ -975,11 +991,16 @@ wss.on('connection', (ws, req) => {
             lastSeen: Date.now()
           });
 
-          // Add to active clients map
+          // Add to active clients map (close any stale prior socket for this device)
           if (!activeClients.has(cleanMobile)) {
             activeClients.set(cleanMobile, new Map());
           }
-          activeClients.get(cleanMobile).set(deviceId, {
+          const userSockets = activeClients.get(cleanMobile);
+          const prevSession = userSockets.get(deviceId);
+          if (prevSession && prevSession.ws && prevSession.ws !== ws) {
+            try { prevSession.ws.terminate(); } catch (_) {}
+          }
+          userSockets.set(deviceId, {
             ws,
             deviceId,
             deviceName,
@@ -1041,8 +1062,9 @@ wss.on('connection', (ws, req) => {
           const messageType = msg.messageType || 'TEXT';
           const mediaId = msg.mediaId || null;
           const isHd = !!msg.isHd;
-          const mediaSize = msg.mediaSize || 0;
-          const durationSec = msg.durationSec || 0;
+          const mediaSize = Number.isFinite(Number(msg.mediaSize)) ? Math.max(0, Number(msg.mediaSize)) : 0;
+          const durationSec = Number.isFinite(Number(msg.durationSec)) ? Math.max(0, Math.floor(Number(msg.durationSec))) : 0;
+          const fileName = sanitizeFileName(msg.fileName || '', '').slice(0, 255);
 
           console.log(`[WS] Message ${messageId} (${messageType}${isHd ? ' [HD]' : ''}): ${sender} (${senderDeviceId}) -> ${recipient}`);
 
@@ -1056,7 +1078,8 @@ wss.on('connection', (ws, req) => {
             mediaId,
             isHd,
             mediaSize,
-            durationSec
+            durationSec,
+            fileName
           });
 
           // 2. Self-Sync: Deliver MSG_SYNC to all OTHER active devices owned by the sender
@@ -1076,7 +1099,8 @@ wss.on('connection', (ws, req) => {
                 mediaId,
                 isHd,
                 mediaSize,
-                durationSec
+                durationSec,
+                fileName
               }));
               console.log(`[WS] Self-synced outgoing message ${messageId} to sender's other device: ${sSession.deviceId}`);
             }
@@ -1098,7 +1122,8 @@ wss.on('connection', (ws, req) => {
               mediaId,
               isHd,
               mediaSize,
-              durationSec
+              durationSec,
+              fileName
             }, offlineSenderDevices);
           }
 
@@ -1113,7 +1138,8 @@ wss.on('connection', (ws, req) => {
             mediaId,
             isHd,
             mediaSize,
-            durationSec
+            durationSec,
+            fileName
           };
 
           // 3. Multi-Device Fan-Out to Recipient
@@ -1139,16 +1165,21 @@ wss.on('connection', (ws, req) => {
 
         case 'STATUS_UPDATE': {
           const target = normalizePhone(msg.to);
+          const statusMsgId = String(msg.id || '').trim();
+          const statusVal = String(msg.status || '').trim();
+          if (!target || !statusMsgId || (statusVal !== 'DELIVERED' && statusVal !== 'READ' && statusVal !== 'SENT')) {
+            break;
+          }
           const statusPayload = {
             type: 'STATUS_UPDATE',
-            id: msg.id,
-            status: msg.status, // "DELIVERED" or "READ"
+            id: statusMsgId,
+            status: statusVal, // "DELIVERED" or "READ"
             from: authenticatedMobile
           };
 
           // Acknowledge delivery/read in offline vault (marked delivered/read without purging)
-          if (msg.status === 'DELIVERED' || msg.status === 'READ') {
-            offlineStore.acknowledgeDelivery(msg.id, authenticatedDeviceId, authenticatedMobile, msg.status);
+          if (statusVal === 'DELIVERED' || statusVal === 'READ') {
+            offlineStore.acknowledgeDelivery(statusMsgId, authenticatedDeviceId, authenticatedMobile, statusVal);
           }
 
           // 1. Deliver to all online devices of the target sender
@@ -1165,7 +1196,7 @@ wss.on('connection', (ws, req) => {
                   }
                 });
                 deliveredToActiveSender = true;
-                console.log(`[WS] Delivered ${msg.status} status for ${msg.id} in real-time to sender ${target}`);
+                console.log(`[WS] Delivered ${statusVal} status for ${statusMsgId} in real-time to sender ${target}`);
               }
             }
           }
@@ -1174,22 +1205,30 @@ wss.on('connection', (ws, req) => {
           const offlineSenderDevices = getOfflineDeviceIds(target);
           if (!deliveredToActiveSender || offlineSenderDevices.length > 0) {
             offlineStore.enqueueStatus(target, statusPayload, offlineSenderDevices.length > 0 ? offlineSenderDevices : null);
-            console.log(`[WS] Queued ${msg.status} status receipt for offline sender ${target}`);
+            console.log(`[WS] Queued ${statusVal} status receipt for offline sender ${target}`);
           }
 
           // 2. Self-Sync: If READ status, synchronize read receipt to reader's other devices
-          if (msg.status === 'READ' && authenticatedMobile) {
+          if (statusVal === 'READ' && authenticatedMobile) {
             const myOtherSessions = getActiveDeviceSessions(authenticatedMobile);
             for (const mSession of myOtherSessions) {
               if (mSession.deviceId !== authenticatedDeviceId && mSession.ws.readyState === WebSocket.OPEN) {
                 mSession.ws.send(JSON.stringify({
                   type: 'STATUS_SYNC',
-                  id: msg.id,
+                  id: statusMsgId,
                   status: 'READ',
                   peerMobile: target
                 }));
               }
             }
+          }
+          break;
+        }
+
+        case 'MSG_SYNC_ACK': {
+          const syncMsgId = String(msg.id || '').trim();
+          if (syncMsgId && authenticatedMobile) {
+            offlineStore.acknowledgeDelivery(syncMsgId, authenticatedDeviceId, authenticatedMobile, 'DELIVERED');
           }
           break;
         }
@@ -1213,6 +1252,8 @@ wss.on('connection', (ws, req) => {
 
         case 'MSG_REACTION': {
           const target = normalizePhone(msg.to);
+          const reactionMsgId = String(msg.id || '').trim();
+          if (!target || !reactionMsgId) break;
           const reactionVal = msg.reaction !== undefined ? msg.reaction : msg.emoji;
           const reactionPayload = {
             type: 'MSG_REACTION',
@@ -1291,6 +1332,7 @@ wss.on('connection', (ws, req) => {
 
         case 'TYPING': {
           const target = normalizePhone(msg.to);
+          if (!target) break;
           const targetSessions = getActiveDeviceSessions(target);
           for (const tSession of targetSessions) {
             if (tSession.ws.readyState === WebSocket.OPEN) {
@@ -1335,7 +1377,11 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'GET_VAULT_ITEMS': {
-          const cleanMobile = normalizePhone(msg.mobile || authenticatedMobile);
+          if (msg.mobile && !phonesMatch(msg.mobile, authenticatedMobile)) {
+            safeWsSend(ws, { type: 'ERROR', message: 'Forbidden: cannot access another account vault' });
+            break;
+          }
+          const cleanMobile = authenticatedMobile;
           const itemsMap = vaultRegistry.get(cleanMobile);
           const items = itemsMap ? Array.from(itemsMap.values()).sort((a, b) => b.createdAt - a.createdAt) : [];
           safeWsSend(ws, {
@@ -1346,8 +1392,12 @@ wss.on('connection', (ws, req) => {
         }
 
         case 'DELETE_VAULT_ITEM': {
+          if (msg.mobile && !phonesMatch(msg.mobile, authenticatedMobile)) {
+            safeWsSend(ws, { type: 'ERROR', message: 'Forbidden: cannot delete from another account vault' });
+            break;
+          }
           const itemId = String(msg.itemId || '').replace(/[^a-zA-Z0-9_-]/g, '');
-          const cleanMobile = normalizePhone(msg.mobile || authenticatedMobile);
+          const cleanMobile = authenticatedMobile;
           if (itemId && cleanMobile && vaultRegistry.has(cleanMobile)) {
             const itemMap = vaultRegistry.get(cleanMobile);
             if (itemMap.has(itemId)) {
