@@ -3,12 +3,45 @@ const http = require('http');
 const https = require('https');
 const WebSocket = require('ws');
 const cors = require('cors');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const cryptoVault = require('./cryptoVault');
 const { getDb } = require('./db');
 const offlineStore = require('./offlineStore');
 const { normalizePhone, phonesMatch } = require('./phoneUtils');
+
+// Load optional .env file (e.g., TURN_SECRET on OCI VM) without extra dependencies
+const envPath = path.join(__dirname, '.env');
+if (fs.existsSync(envPath)) {
+  try {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  } catch (e) {
+    console.warn('[Config] Failed to read .env file:', e.message);
+  }
+}
+
+const TURN_SECRET = (process.env.TURN_SECRET || '').trim();
+const TURN_HOST = (process.env.TURN_HOST || 'stealth-chat.duckdns.org').trim();
+const TURN_UDP_PORT = parseInt(process.env.TURN_UDP_PORT || '3478', 10) || 3478;
+const TURN_TLS_PORT = parseInt(process.env.TURN_TLS_PORT || '5349', 10) || 5349;
+const TURN_TTL_SECONDS = parseInt(process.env.TURN_TTL_SECONDS || '3600', 10) || 3600;
+const CALL_RING_TIMEOUT_MS = 45 * 1000;
+const CALL_DISCONNECT_GRACE_MS = 10 * 1000;
 
 const app = express();
 app.use(cors());
@@ -84,6 +117,9 @@ const vaultRegistry = new Map();
 const activeClients = new Map();
 const registeredDevices = new Map();
 const registeredUsers = new Map();
+
+// Ephemeral in-memory WebRTC call state (never persisted to SQLite/offline vault)
+const activeCalls = new Map();
 
 function normalizeVaultMediaType(rawType, fileName = '') {
   const t = String(rawType || '').trim().toUpperCase();
@@ -266,6 +302,159 @@ function getActiveDeviceSessions(phone) {
     }
   }
   return sessions;
+}
+
+// Helper to get a specific active device session for a phone
+function getSessionByDevice(phone, deviceId) {
+  if (!phone || !deviceId) return null;
+  const norm = normalizePhone(phone);
+  for (const [clientMobile, deviceMap] of activeClients.entries()) {
+    if (phonesMatch(clientMobile, norm)) {
+      const session = deviceMap.get(deviceId);
+      if (session && session.ws && session.ws.readyState === WebSocket.OPEN) {
+        return session;
+      }
+    }
+  }
+  return null;
+}
+
+function getCallRecordForParticipant(callId, mobile) {
+  const call = activeCalls.get(callId);
+  if (!call) return null;
+  const isCaller = phonesMatch(call.callerMobile, mobile);
+  const isCallee = phonesMatch(call.calleeMobile, mobile);
+  if (!isCaller && !isCallee) return null;
+  return { call, isCaller, isCallee };
+}
+
+function isUserBusyInCall(phone, excludeCallId = null) {
+  const norm = normalizePhone(phone);
+  for (const [cid, call] of activeCalls.entries()) {
+    if (excludeCallId && cid === excludeCallId) continue;
+    if (phonesMatch(call.callerMobile, norm) || phonesMatch(call.calleeMobile, norm)) {
+      return cid;
+    }
+  }
+  return null;
+}
+
+function cleanupCall(callId) {
+  const call = activeCalls.get(callId);
+  if (!call) return null;
+  if (call.ringTimer) {
+    clearTimeout(call.ringTimer);
+    call.ringTimer = null;
+  }
+  if (call.callerDisconnectTimer) {
+    clearTimeout(call.callerDisconnectTimer);
+    call.callerDisconnectTimer = null;
+  }
+  if (call.calleeDisconnectTimer) {
+    clearTimeout(call.calleeDisconnectTimer);
+    call.calleeDisconnectTimer = null;
+  }
+  activeCalls.delete(callId);
+  return call;
+}
+
+function clearDisconnectTimerForDevice(mobile, deviceId) {
+  for (const call of activeCalls.values()) {
+    if (phonesMatch(call.callerMobile, mobile) && call.callerDeviceId === deviceId && call.callerDisconnectTimer) {
+      clearTimeout(call.callerDisconnectTimer);
+      call.callerDisconnectTimer = null;
+    }
+    if (phonesMatch(call.calleeMobile, mobile) && call.calleeDeviceId === deviceId && call.calleeDisconnectTimer) {
+      clearTimeout(call.calleeDisconnectTimer);
+      call.calleeDisconnectTimer = null;
+    }
+  }
+}
+
+function scheduleCallDisconnectCleanup(mobile, deviceId) {
+  for (const [callId, call] of activeCalls.entries()) {
+    const isCallerMatch = phonesMatch(call.callerMobile, mobile) && call.callerDeviceId === deviceId;
+    const isCalleeMatch = phonesMatch(call.calleeMobile, mobile) && call.calleeDeviceId === deviceId;
+    if (!isCallerMatch && !isCalleeMatch) continue;
+
+    // If callee has multiple ringing devices and only one dropped before answering, let the others keep ringing
+    if (call.state === 'RINGING' && !isCallerMatch) continue;
+
+    const timerKey = isCallerMatch ? 'callerDisconnectTimer' : 'calleeDisconnectTimer';
+    if (call[timerKey]) continue;
+
+    call[timerKey] = setTimeout(() => {
+      const current = activeCalls.get(callId);
+      if (!current) return;
+      current[timerKey] = null;
+
+      // Re-check whether device reconnected during grace period
+      if (getSessionByDevice(mobile, deviceId)) return;
+
+      console.log(`[RTC] Call ${callId} ended after disconnect grace (${mobile}/${deviceId})`);
+      if (current.state === 'RINGING' && isCallerMatch) {
+        for (const s of getActiveDeviceSessions(current.calleeMobile)) {
+          safeWsSend(s.ws, {
+            type: 'CALL_CANCEL',
+            callId,
+            from: current.callerMobile,
+            reason: 'DISCONNECTED'
+          });
+        }
+      } else {
+        const peerMobile = isCallerMatch ? current.calleeMobile : current.callerMobile;
+        const peerDeviceId = isCallerMatch ? current.calleeDeviceId : current.callerDeviceId;
+        const peerSession = getSessionByDevice(peerMobile, peerDeviceId);
+        if (peerSession) {
+          safeWsSend(peerSession.ws, {
+            type: 'CALL_HANGUP',
+            callId,
+            from: mobile,
+            reason: 'DISCONNECTED'
+          });
+        } else {
+          for (const s of getActiveDeviceSessions(peerMobile)) {
+            safeWsSend(s.ws, {
+              type: 'CALL_HANGUP',
+              callId,
+              from: mobile,
+              reason: 'DISCONNECTED'
+            });
+          }
+        }
+      }
+      cleanupCall(callId);
+    }, CALL_DISCONNECT_GRACE_MS);
+    if (call[timerKey].unref) call[timerKey].unref();
+  }
+}
+
+function buildIceServersResponse(cleanMobile) {
+  const iceServers = [
+    { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
+  ];
+  if (TURN_HOST) {
+    iceServers.push({ urls: [`stun:${TURN_HOST}:${TURN_UDP_PORT}`] });
+  }
+  if (TURN_SECRET && TURN_HOST) {
+    const expiry = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
+    const username = `${expiry}:${cleanMobile}`;
+    const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
+    iceServers.push({
+      urls: [
+        `turn:${TURN_HOST}:${TURN_UDP_PORT}?transport=udp`,
+        `turn:${TURN_HOST}:${TURN_UDP_PORT}?transport=tcp`,
+        `turns:${TURN_HOST}:${TURN_TLS_PORT}?transport=tcp`
+      ],
+      username,
+      credential
+    });
+  }
+  return {
+    iceServers,
+    ttlSeconds: TURN_TTL_SECONDS,
+    turnEnabled: !!(TURN_SECRET && TURN_HOST)
+  };
 }
 
 // Helper to find client session by exact or flexible phone match (backwards compatibility)
@@ -528,12 +717,24 @@ app.get('/health', (req, res) => {
       atRest: true
     },
     activeConnections: totalConnections,
+    activeCallsCount: activeCalls.size,
+    turnConfigured: !!(TURN_SECRET && TURN_HOST),
     registeredUsersCount: registeredUsers.size,
     registeredDevicesCount: totalDevices,
     offlineMessagesCount: stats.pendingMessagesCount,
     offlineStatusesCount: stats.pendingStatusesCount,
     timestamp: new Date().toISOString()
   });
+});
+
+// Ephemeral WebRTC ICE / TURN credentials endpoint (short-lived HMAC-SHA1)
+app.get('/api/rtc/ice-servers', (req, res) => {
+  const cleanMobile = normalizePhone(req.query.mobile || req.headers['x-mobile']);
+  if (!cleanMobile) {
+    return res.status(400).json({ error: 'Valid mobile number required' });
+  }
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.json(buildIceServersResponse(cleanMobile));
 });
 
 app.post('/api/users/register', (req, res) => {
@@ -1038,6 +1239,9 @@ wss.on('connection', (ws, req) => {
             }
           }
 
+          // Clear any disconnect grace timer for an in-progress call on this device
+          clearDisconnectTimerForDevice(cleanMobile, deviceId);
+
           // Flush offline queued messages held in encrypted vault for this device
           flushVaultForDevice(cleanMobile, deviceId, ws);
           break;
@@ -1418,6 +1622,321 @@ wss.on('connection', (ws, req) => {
           break;
         }
 
+        case 'CALL_INVITE': {
+          const callId = String(msg.callId || '').trim().slice(0, 128);
+          const to = normalizePhone(msg.to);
+          const mediaType = String(msg.mediaType || 'AUDIO').toUpperCase() === 'VIDEO' ? 'VIDEO' : 'AUDIO';
+          const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
+          const callerDeviceId = authenticatedDeviceId || 'default';
+
+          if (!callId || !to || !sdp) {
+            safeWsSend(ws, { type: 'ERROR', message: 'Invalid CALL_INVITE payload' });
+            break;
+          }
+          if (phonesMatch(to, authenticatedMobile)) {
+            safeWsSend(ws, { type: 'CALL_UNAVAILABLE', callId, to, reason: 'SELF_CALL' });
+            break;
+          }
+          if (activeCalls.has(callId)) {
+            safeWsSend(ws, { type: 'CALL_REJECT', callId, from: to, reason: 'BUSY' });
+            break;
+          }
+          if (isUserBusyInCall(authenticatedMobile)) {
+            safeWsSend(ws, { type: 'CALL_REJECT', callId, from: to, reason: 'BUSY' });
+            break;
+          }
+          const calleeSessions = getActiveDeviceSessions(to);
+          if (calleeSessions.length === 0) {
+            safeWsSend(ws, { type: 'CALL_UNAVAILABLE', callId, to, reason: 'OFFLINE' });
+            break;
+          }
+          if (isUserBusyInCall(to)) {
+            safeWsSend(ws, { type: 'CALL_REJECT', callId, from: to, reason: 'BUSY' });
+            break;
+          }
+
+          const ringTimer = setTimeout(() => {
+            const current = activeCalls.get(callId);
+            if (!current || current.state !== 'RINGING') return;
+            console.log(`[RTC] Call ${callId} timed out (no answer)`);
+            const callerSession = getSessionByDevice(current.callerMobile, current.callerDeviceId);
+            if (callerSession) {
+              safeWsSend(callerSession.ws, {
+                type: 'CALL_HANGUP',
+                callId,
+                from: current.calleeMobile,
+                reason: 'NO_ANSWER'
+              });
+            }
+            for (const s of getActiveDeviceSessions(current.calleeMobile)) {
+              safeWsSend(s.ws, {
+                type: 'CALL_STATE_SYNC',
+                callId,
+                state: 'TIMEOUT'
+              });
+            }
+            cleanupCall(callId);
+          }, CALL_RING_TIMEOUT_MS);
+          if (ringTimer.unref) ringTimer.unref();
+
+          activeCalls.set(callId, {
+            callId,
+            callerMobile: authenticatedMobile,
+            callerDeviceId,
+            calleeMobile: to,
+            calleeDeviceId: null,
+            mediaType,
+            state: 'RINGING',
+            startedAt: Date.now(),
+            answeredAt: null,
+            ringTimer,
+            callerDisconnectTimer: null,
+            calleeDisconnectTimer: null
+          });
+
+          const invitePayload = {
+            type: 'CALL_INVITE',
+            callId,
+            from: authenticatedMobile,
+            callerNickname: msg.callerNickname || registeredUsers.get(authenticatedMobile)?.nickname || authenticatedMobile,
+            callerDeviceId,
+            to,
+            mediaType,
+            sdp,
+            timestamp: msg.timestamp || Date.now()
+          };
+          for (const s of calleeSessions) {
+            safeWsSend(s.ws, invitePayload);
+          }
+          console.log(`[RTC] Invite ${callId} (${mediaType}): ${authenticatedMobile} -> ${to} (${calleeSessions.length} device(s))`);
+          break;
+        }
+
+        case 'CALL_RINGING': {
+          const callId = String(msg.callId || '').trim();
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || !entry.isCallee || entry.call.state !== 'RINGING') break;
+          const callerSession = getSessionByDevice(entry.call.callerMobile, entry.call.callerDeviceId);
+          if (callerSession) {
+            safeWsSend(callerSession.ws, {
+              type: 'CALL_RINGING',
+              callId,
+              from: authenticatedMobile,
+              calleeDeviceId: authenticatedDeviceId
+            });
+          }
+          break;
+        }
+
+        case 'CALL_ANSWER': {
+          const callId = String(msg.callId || '').trim();
+          const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || !entry.isCallee || entry.call.state !== 'RINGING' || !sdp) break;
+
+          const { call } = entry;
+          if (call.ringTimer) {
+            clearTimeout(call.ringTimer);
+            call.ringTimer = null;
+          }
+          call.state = 'CONNECTED';
+          call.calleeDeviceId = authenticatedDeviceId;
+          call.answeredAt = Date.now();
+
+          const callerSession = getSessionByDevice(call.callerMobile, call.callerDeviceId);
+          if (callerSession) {
+            safeWsSend(callerSession.ws, {
+              type: 'CALL_ANSWER',
+              callId,
+              from: authenticatedMobile,
+              calleeDeviceId: authenticatedDeviceId,
+              mediaType: call.mediaType,
+              sdp
+            });
+          }
+
+          // Stop ringing on callee's other linked devices immediately
+          for (const s of getActiveDeviceSessions(call.calleeMobile)) {
+            if (s.deviceId !== authenticatedDeviceId) {
+              safeWsSend(s.ws, {
+                type: 'CALL_STATE_SYNC',
+                callId,
+                state: 'ANSWERED_ELSEWHERE',
+                handledByDeviceId: authenticatedDeviceId
+              });
+            }
+          }
+          console.log(`[RTC] Call ${callId} answered by ${authenticatedMobile} (${authenticatedDeviceId})`);
+          break;
+        }
+
+        case 'CALL_ICE': {
+          const callId = String(msg.callId || '').trim();
+          const candidate = msg.candidate;
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || !candidate) break;
+
+          const { call, isCaller } = entry;
+          const icePayload = {
+            type: 'CALL_ICE',
+            callId,
+            from: authenticatedMobile,
+            fromDeviceId: authenticatedDeviceId,
+            candidate
+          };
+          if (isCaller) {
+            if (call.calleeDeviceId) {
+              const targetSession = getSessionByDevice(call.calleeMobile, call.calleeDeviceId);
+              if (targetSession) safeWsSend(targetSession.ws, icePayload);
+            } else {
+              for (const s of getActiveDeviceSessions(call.calleeMobile)) {
+                safeWsSend(s.ws, icePayload);
+              }
+            }
+          } else {
+            const callerSession = getSessionByDevice(call.callerMobile, call.callerDeviceId);
+            if (callerSession) safeWsSend(callerSession.ws, icePayload);
+          }
+          break;
+        }
+
+        case 'CALL_REJECT': {
+          const callId = String(msg.callId || '').trim();
+          const reason = String(msg.reason || 'DECLINED').toUpperCase() === 'BUSY' ? 'BUSY' : 'DECLINED';
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || !entry.isCallee) break;
+
+          const { call } = entry;
+          const callerSession = getSessionByDevice(call.callerMobile, call.callerDeviceId);
+          if (callerSession) {
+            safeWsSend(callerSession.ws, {
+              type: 'CALL_REJECT',
+              callId,
+              from: authenticatedMobile,
+              reason
+            });
+          }
+          for (const s of getActiveDeviceSessions(call.calleeMobile)) {
+            if (s.deviceId !== authenticatedDeviceId) {
+              safeWsSend(s.ws, {
+                type: 'CALL_STATE_SYNC',
+                callId,
+                state: 'REJECTED_ELSEWHERE',
+                reason
+              });
+            }
+          }
+          cleanupCall(callId);
+          console.log(`[RTC] Call ${callId} rejected (${reason}) by ${authenticatedMobile}`);
+          break;
+        }
+
+        case 'CALL_CANCEL': {
+          const callId = String(msg.callId || '').trim();
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || !entry.isCaller) break;
+
+          const { call } = entry;
+          for (const s of getActiveDeviceSessions(call.calleeMobile)) {
+            safeWsSend(s.ws, {
+              type: 'CALL_CANCEL',
+              callId,
+              from: authenticatedMobile,
+              reason: String(msg.reason || 'CANCELLED').slice(0, 32)
+            });
+          }
+          cleanupCall(callId);
+          console.log(`[RTC] Call ${callId} cancelled by ${authenticatedMobile}`);
+          break;
+        }
+
+        case 'CALL_HANGUP': {
+          const callId = String(msg.callId || '').trim();
+          const reason = String(msg.reason || 'HANGUP').slice(0, 32);
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry) break;
+
+          const { call, isCaller } = entry;
+          const peerMobile = isCaller ? call.calleeMobile : call.callerMobile;
+          const peerDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
+          const hangupPayload = {
+            type: 'CALL_HANGUP',
+            callId,
+            from: authenticatedMobile,
+            reason
+          };
+          if (peerDeviceId) {
+            const peerSession = getSessionByDevice(peerMobile, peerDeviceId);
+            if (peerSession) safeWsSend(peerSession.ws, hangupPayload);
+          } else {
+            for (const s of getActiveDeviceSessions(peerMobile)) {
+              safeWsSend(s.ws, hangupPayload);
+            }
+          }
+          for (const s of getActiveDeviceSessions(authenticatedMobile)) {
+            if (s.deviceId !== authenticatedDeviceId) {
+              safeWsSend(s.ws, {
+                type: 'CALL_STATE_SYNC',
+                callId,
+                state: 'ENDED',
+                reason
+              });
+            }
+          }
+          cleanupCall(callId);
+          console.log(`[RTC] Call ${callId} ended (${reason}) by ${authenticatedMobile}`);
+          break;
+        }
+
+        case 'CALL_RENEGOTIATE': {
+          const callId = String(msg.callId || '').trim();
+          const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
+          const renegotiationType = String(msg.renegotiationType || 'OFFER').toUpperCase();
+          const mediaType = String(msg.mediaType || '').toUpperCase();
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry || entry.call.state !== 'CONNECTED' || !sdp) break;
+
+          const { call, isCaller } = entry;
+          if (renegotiationType === 'ANSWER' && (mediaType === 'AUDIO' || mediaType === 'VIDEO')) {
+            call.mediaType = mediaType;
+          }
+          const peerMobile = isCaller ? call.calleeMobile : call.callerMobile;
+          const peerDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
+          const peerSession = getSessionByDevice(peerMobile, peerDeviceId);
+          if (peerSession) {
+            safeWsSend(peerSession.ws, {
+              type: 'CALL_RENEGOTIATE',
+              callId,
+              from: authenticatedMobile,
+              mediaType: mediaType === 'VIDEO' ? 'VIDEO' : (mediaType === 'AUDIO' ? 'AUDIO' : call.mediaType),
+              renegotiationType,
+              sdp,
+              purpose: String(msg.purpose || 'MEDIA').slice(0, 24)
+            });
+          }
+          break;
+        }
+
+        case 'CALL_MEDIA_TOGGLE': {
+          const callId = String(msg.callId || '').trim();
+          const entry = getCallRecordForParticipant(callId, authenticatedMobile);
+          if (!entry) break;
+          const { call, isCaller } = entry;
+          const peerMobile = isCaller ? call.calleeMobile : call.callerMobile;
+          const peerDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
+          const peerSession = getSessionByDevice(peerMobile, peerDeviceId);
+          if (peerSession) {
+            safeWsSend(peerSession.ws, {
+              type: 'CALL_MEDIA_TOGGLE',
+              callId,
+              from: authenticatedMobile,
+              audioMuted: !!msg.audioMuted,
+              videoEnabled: !!msg.videoEnabled
+            });
+          }
+          break;
+        }
+
         case 'PING': {
           safeWsSend(ws, { type: 'PONG' });
           break;
@@ -1448,6 +1967,7 @@ wss.on('connection', (ws, req) => {
         }
       }
       updateDeviceLastSeen(authenticatedMobile, authenticatedDeviceId, Date.now());
+      scheduleCallDisconnectCleanup(authenticatedMobile, authenticatedDeviceId);
 
       // Broadcast update to remaining active devices
       const remaining = getActiveDeviceSessions(authenticatedMobile);
