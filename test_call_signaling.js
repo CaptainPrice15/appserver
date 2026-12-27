@@ -146,6 +146,14 @@ async function main() {
     const iceFromA = await waitForType(bob1, 'CALL_ICE');
     assert.strictEqual(iceFromA.candidate, 'enc_cand_a');
 
+    // Stale CALL_REJECT / CALL_HANGUP / CALL_ICE from unpaired Bob2 must NOT disrupt Bob1's live call
+    bob2.ws.send(JSON.stringify({ type: 'CALL_REJECT', callId: 'call_1', to: '+15551111', reason: 'DECLINED' }));
+    bob2.ws.send(JSON.stringify({ type: 'CALL_HANGUP', callId: 'call_1', to: '+15551111', reason: 'HANGUP' }));
+    bob2.ws.send(JSON.stringify({ type: 'CALL_ICE', callId: 'call_1', to: '+15551111', candidate: 'bogus' }));
+    await sleep(120);
+    assert.strictEqual(alice.messages.filter((m) => m.type === 'CALL_REJECT' || m.type === 'CALL_HANGUP' || m.type === 'CALL_ICE').length, 0);
+    console.log('[PASS] Unpaired linked device cannot reject, hangup, or inject ICE into connected call');
+
     alice.ws.send(JSON.stringify({
       type: 'CALL_RENEGOTIATE', callId: 'call_1', to: '+15552222', mediaType: 'VIDEO', renegotiationType: 'OFFER', sdp: 'enc_video_offer', purpose: 'UPGRADE'
     }));
@@ -162,6 +170,29 @@ async function main() {
     const hangup = await waitForType(bob1, 'CALL_HANGUP');
     assert.strictEqual(hangup.reason, 'HANGUP');
     console.log('[PASS] Trickle ICE, mid-call renegotiation, media toggle & hangup');
+
+    // 7. Simultaneous glare returns GLARE sync instead of fake BUSY
+    alice.ws.send(JSON.stringify({
+      type: 'CALL_INVITE', callId: 'call_glare_a', to: '+15553333', mediaType: 'AUDIO', sdp: 'enc_offer_ga'
+    }));
+    await waitForType(charlie, 'CALL_INVITE');
+    charlie.ws.send(JSON.stringify({
+      type: 'CALL_INVITE', callId: 'call_glare_c', to: '+15551111', mediaType: 'AUDIO', sdp: 'enc_offer_gc'
+    }));
+    const glare = await waitForType(charlie, 'CALL_STATE_SYNC');
+    assert.strictEqual(glare.state, 'GLARE');
+    assert.strictEqual(glare.peerCallId, 'call_glare_a');
+    alice.ws.send(JSON.stringify({ type: 'CALL_CANCEL', callId: 'call_glare_a', to: '+15553333' }));
+    await waitForType(charlie, 'CALL_CANCEL');
+    console.log('[PASS] Simultaneous call glare emits GLARE sync without fake BUSY');
+
+    // 8. Oversized SDP rejected
+    alice.ws.send(JSON.stringify({
+      type: 'CALL_INVITE', callId: 'call_huge', to: '+15553333', mediaType: 'AUDIO', sdp: 'x'.repeat(140000)
+    }));
+    const err = await waitForType(alice, 'ERROR');
+    assert.ok(err.message.includes('Invalid CALL_INVITE'));
+    console.log('[PASS] Oversized SDP rejected cleanly');
 
     alice.ws.close();
     bob1.ws.close();

@@ -430,6 +430,7 @@ function scheduleCallDisconnectCleanup(mobile, deviceId) {
 }
 
 function buildIceServersResponse(cleanMobile) {
+  const safeUserSuffix = String(cleanMobile || 'user').replace(/:/g, '_');
   const iceServers = [
     { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }
   ];
@@ -438,7 +439,7 @@ function buildIceServersResponse(cleanMobile) {
   }
   if (TURN_SECRET && TURN_HOST) {
     const expiry = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
-    const username = `${expiry}:${cleanMobile}`;
+    const username = `${expiry}:${safeUserSuffix}`;
     const credential = crypto.createHmac('sha1', TURN_SECRET).update(username).digest('base64');
     iceServers.push({
       urls: [
@@ -455,6 +456,25 @@ function buildIceServersResponse(cleanMobile) {
     ttlSeconds: TURN_TTL_SECONDS,
     turnEnabled: !!(TURN_SECRET && TURN_HOST)
   };
+}
+
+function findReverseRingingCall(callerMobile, calleeMobile) {
+  for (const call of activeCalls.values()) {
+    if (
+      call.state === 'RINGING' &&
+      phonesMatch(call.callerMobile, calleeMobile) &&
+      phonesMatch(call.calleeMobile, callerMobile)
+    ) {
+      return call;
+    }
+  }
+  return null;
+}
+
+function isPairedSession(call, isCaller, deviceId) {
+  if (call.state !== 'CONNECTED') return true;
+  if (isCaller) return !call.callerDeviceId || call.callerDeviceId === deviceId;
+  return !call.calleeDeviceId || call.calleeDeviceId === deviceId;
 }
 
 // Helper to find client session by exact or flexible phone match (backwards compatibility)
@@ -1629,12 +1649,23 @@ wss.on('connection', (ws, req) => {
           const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
           const callerDeviceId = authenticatedDeviceId || 'default';
 
-          if (!callId || !to || !sdp) {
+          if (!callId || !to || !sdp || sdp.length > 131072) {
             safeWsSend(ws, { type: 'ERROR', message: 'Invalid CALL_INVITE payload' });
             break;
           }
           if (phonesMatch(to, authenticatedMobile)) {
             safeWsSend(ws, { type: 'CALL_UNAVAILABLE', callId, to, reason: 'SELF_CALL' });
+            break;
+          }
+          // Handle simultaneous call glare without emitting a fake BUSY log
+          const reverseCall = findReverseRingingCall(authenticatedMobile, to);
+          if (reverseCall) {
+            safeWsSend(ws, {
+              type: 'CALL_STATE_SYNC',
+              callId,
+              state: 'GLARE',
+              peerCallId: reverseCall.callId
+            });
             break;
           }
           if (activeCalls.has(callId)) {
@@ -1694,11 +1725,12 @@ wss.on('connection', (ws, req) => {
             calleeDisconnectTimer: null
           });
 
+          const rawNick = msg.callerNickname || registeredUsers.get(authenticatedMobile)?.nickname || authenticatedMobile;
           const invitePayload = {
             type: 'CALL_INVITE',
             callId,
             from: authenticatedMobile,
-            callerNickname: msg.callerNickname || registeredUsers.get(authenticatedMobile)?.nickname || authenticatedMobile,
+            callerNickname: String(rawNick).slice(0, 64),
             callerDeviceId,
             to,
             mediaType,
@@ -1732,7 +1764,7 @@ wss.on('connection', (ws, req) => {
           const callId = String(msg.callId || '').trim();
           const sdp = typeof msg.sdp === 'string' ? msg.sdp : '';
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
-          if (!entry || !entry.isCallee || entry.call.state !== 'RINGING' || !sdp) break;
+          if (!entry || !entry.isCallee || entry.call.state !== 'RINGING' || !sdp || sdp.length > 131072) break;
 
           const { call } = entry;
           if (call.ringTimer) {
@@ -1773,10 +1805,13 @@ wss.on('connection', (ws, req) => {
         case 'CALL_ICE': {
           const callId = String(msg.callId || '').trim();
           const candidate = msg.candidate;
+          if (typeof candidate === 'string' && candidate.length > 16384) break;
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
           if (!entry || !candidate) break;
 
           const { call, isCaller } = entry;
+          if (!isPairedSession(call, isCaller, authenticatedDeviceId)) break;
+
           const icePayload = {
             type: 'CALL_ICE',
             callId,
@@ -1804,7 +1839,8 @@ wss.on('connection', (ws, req) => {
           const callId = String(msg.callId || '').trim();
           const reason = String(msg.reason || 'DECLINED').toUpperCase() === 'BUSY' ? 'BUSY' : 'DECLINED';
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
-          if (!entry || !entry.isCallee) break;
+          // Only reject calls that are still ringing so a stale second device cannot drop an answered call
+          if (!entry || !entry.isCallee || entry.call.state !== 'RINGING') break;
 
           const { call } = entry;
           const callerSession = getSessionByDevice(call.callerMobile, call.callerDeviceId);
@@ -1834,7 +1870,7 @@ wss.on('connection', (ws, req) => {
         case 'CALL_CANCEL': {
           const callId = String(msg.callId || '').trim();
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
-          if (!entry || !entry.isCaller) break;
+          if (!entry || !entry.isCaller || entry.call.state !== 'RINGING') break;
 
           const { call } = entry;
           for (const s of getActiveDeviceSessions(call.calleeMobile)) {
@@ -1857,6 +1893,8 @@ wss.on('connection', (ws, req) => {
           if (!entry) break;
 
           const { call, isCaller } = entry;
+          if (!isPairedSession(call, isCaller, authenticatedDeviceId)) break;
+
           const peerMobile = isCaller ? call.calleeMobile : call.callerMobile;
           const peerDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
           const hangupPayload = {
@@ -1894,9 +1932,11 @@ wss.on('connection', (ws, req) => {
           const renegotiationType = String(msg.renegotiationType || 'OFFER').toUpperCase();
           const mediaType = String(msg.mediaType || '').toUpperCase();
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
-          if (!entry || entry.call.state !== 'CONNECTED' || !sdp) break;
+          if (!entry || entry.call.state !== 'CONNECTED' || !sdp || sdp.length > 131072) break;
 
           const { call, isCaller } = entry;
+          if (!isPairedSession(call, isCaller, authenticatedDeviceId)) break;
+
           if (renegotiationType === 'ANSWER' && (mediaType === 'AUDIO' || mediaType === 'VIDEO')) {
             call.mediaType = mediaType;
           }
@@ -1922,6 +1962,8 @@ wss.on('connection', (ws, req) => {
           const entry = getCallRecordForParticipant(callId, authenticatedMobile);
           if (!entry) break;
           const { call, isCaller } = entry;
+          if (!isPairedSession(call, isCaller, authenticatedDeviceId)) break;
+
           const peerMobile = isCaller ? call.calleeMobile : call.callerMobile;
           const peerDeviceId = isCaller ? call.calleeDeviceId : call.callerDeviceId;
           const peerSession = getSessionByDevice(peerMobile, peerDeviceId);

@@ -31,7 +31,7 @@ $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y coturn openssl
 ENV_FILE="${SERVER_DIR}/.env"
 TURN_SECRET=""
 if [ -f "$ENV_FILE" ]; then
-  TURN_SECRET="$(grep -E '^TURN_SECRET=' "$ENV_FILE" | head -n1 | cut -d'=' -f2- || true)"
+  TURN_SECRET="$(grep -E '^TURN_SECRET=' "$ENV_FILE" | head -n1 | cut -d'=' -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
 fi
 if [ -z "$TURN_SECRET" ]; then
   TURN_SECRET="$(openssl rand -hex 32)"
@@ -39,6 +39,7 @@ if [ -z "$TURN_SECRET" ]; then
   touch "$ENV_FILE"
   chmod 600 "$ENV_FILE"
   {
+    echo ""
     echo "TURN_SECRET=${TURN_SECRET}"
     echo "TURN_HOST=${DOMAIN}"
     echo "TURN_UDP_PORT=3478"
@@ -112,12 +113,12 @@ simple-log
 ${TLS_BLOCK}
 EOF
 
-# Open host firewall ports (iptables + ufw)
+# Open host firewall ports idempotently (iptables + ufw)
 echo "Opening host firewall ports for TURN (${MIN_PORT}-${MAX_PORT}/udp, 3478/tcp+udp, 5349/tcp)..."
-$SUDO iptables -I INPUT 1 -p udp --dport 3478 -j ACCEPT 2>/dev/null || true
-$SUDO iptables -I INPUT 1 -p tcp --dport 3478 -j ACCEPT 2>/dev/null || true
-$SUDO iptables -I INPUT 1 -p tcp --dport 5349 -j ACCEPT 2>/dev/null || true
-$SUDO iptables -I INPUT 1 -p udp --dport "${MIN_PORT}:${MAX_PORT}" -j ACCEPT 2>/dev/null || true
+$SUDO iptables -C INPUT -p udp --dport 3478 -j ACCEPT 2>/dev/null || $SUDO iptables -I INPUT 1 -p udp --dport 3478 -j ACCEPT 2>/dev/null || true
+$SUDO iptables -C INPUT -p tcp --dport 3478 -j ACCEPT 2>/dev/null || $SUDO iptables -I INPUT 1 -p tcp --dport 3478 -j ACCEPT 2>/dev/null || true
+$SUDO iptables -C INPUT -p tcp --dport 5349 -j ACCEPT 2>/dev/null || $SUDO iptables -I INPUT 1 -p tcp --dport 5349 -j ACCEPT 2>/dev/null || true
+$SUDO iptables -C INPUT -p udp --dport "${MIN_PORT}:${MAX_PORT}" -j ACCEPT 2>/dev/null || $SUDO iptables -I INPUT 1 -p udp --dport "${MIN_PORT}:${MAX_PORT}" -j ACCEPT 2>/dev/null || true
 $SUDO netfilter-persistent save 2>/dev/null || true
 
 if command -v ufw > /dev/null; then
